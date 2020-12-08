@@ -3,9 +3,9 @@ from NistoRoboto.shared.exceptions import EmptyException
 import numpy as np
 import copy
 
-from NistoRoboto.shared.units import ureg
+from NistoRoboto.shared.units import units,AVOGADROS
+from NistoRoboto.prep.types import types
 
-AVOGADROS_NUMBER = 6.0221409e+23*ureg('1/mol')
 
 class Mixture:
     '''
@@ -13,6 +13,8 @@ class Mixture:
         - unit support
     '''
     def __init__(self,components=None):
+        self.type=types.BaseMixture
+
         if components is None:
             components = []
         elif isinstance(components,Component):
@@ -192,9 +194,14 @@ class Mixture:
         return {name:component.mass/total_volume for name,component in self.components.items()}
 
     @property
-    def molarity(self):
+    def molarity(self,units='millimolar'):
         total_volume = self.volume
-        return {name:component.moles/total_volume for name,component in self.components.items() if component._has_formula}
+        result = {name:component.moles/total_volume for name,component in self.components.items() if component._has_formula}
+        try:
+            result = {k:v.to(units) for k,v in result.items()}
+        except AttributeError:
+            pass
+        return result
     
     def set_mass_fractions(self,fractions,total_mass=None):
         '''
@@ -275,7 +282,7 @@ class Mixture:
         if self.components[name].formula is None:
             raise RuntimeError('Cannot set molarity without formula defined')
 
-        molar_mass = self.components[name].formula.molecular_mass*AVOGADROS_NUMBER
+        molar_mass = self.components[name].formula.molecular_mass*AVOGADROS
         self.components[name].mass = molarity*molar_mass*self.volume #Assumes volume is in mL
 
     def remove_volume(self,amount):
