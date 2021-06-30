@@ -28,31 +28,78 @@ def get_post(id, check_author=True):
     return post
 
 
-@bp.route("/stock/<int:page>/<int:per_page>", methods=("GET", "POST"))
-def stock_index(page, per_page):
+@bp.route("/stock/<int:page>", methods=("GET", "POST"))
+def index(page):
     db = get_db()
     posts = db.execute(
-        "SELECT * FROM stock ORDER BY created DESC"
+        "SELECT * FROM stock"
     ).fetchall()
 
-    per_page = int(request.form.get("number", per_page))
+    session['per_page'] = 10
+
+    per_page = request.form.get("number")
+
+    if per_page == '' or per_page is None:
+        per_page = session['per_page']
+
+    per_page = int(per_page)
+    session['per_page'] = per_page
+
     radius = 2
     total = len(posts)
     pages = ceil(total / per_page)  # this is the number of pages
     offset = (page - 1) * per_page  # offset for SQL query
 
-    session['stock_url'] = url_for('stock.stock_index', page=page,
-                                   per_page=per_page)  # save last URL for going back. easier than using cookies
+    session['stock_url'] = url_for('stock.index', page=page)  # save last URL for going back. easier than using cookies
 
     if page > pages + 1 or page < 1:
         abort(404, "Out of range")
 
     posts = db.execute(
-        "SELECT * FROM component ORDER BY created DESC LIMIT ? OFFSET ?", (per_page, offset)
+        "SELECT * FROM stock ORDER BY id LIMIT ? OFFSET ?", (per_page, offset)
     ).fetchall()
 
     return render_template("stock/view_stock.html", posts=posts, total=total, per_page=per_page, pages=pages, page=page,
                            radius=radius)
+
+
+@bp.route("/stock/<int:id>/detail", methods=("GET", "POST"))
+def detail(id):
+    post = get_post(id)
+    db = get_db()
+    components = db.execute(
+        "SELECT * FROM stock_component WHERE stock_id = ? ORDER BY component_id", (id,)
+    ).fetchall()
+
+    names = []
+
+    for p in components:
+        nombre = db.execute("SELECT name FROM component WHERE id = ?", (p[2],)).fetchone()
+        print("NOMBRE" + nombre[0])
+        names.append(nombre[0])
+
+    return render_template("stock/view_stock_detail.html", post=post, components=components, names=names, back=session['stock_url'])
+
+
+@bp.route("/stock/<int:id>/update", methods=("GET", "POST"))
+def update(id):
+    post = get_post(id)
+
+    if request.method == "POST":
+
+        name = request.form['name']
+
+        if not name.isdecimal():
+            db = get_db()
+            db.execute(
+                "UPDATE stock SET name = ? WHERE id = ?",
+                (name, id)
+            )
+
+            db.commit()
+            return redirect(session['stock_url'])
+
+    return render_template("stock/update_stock.html", post=post, back=session['stock_url'])
 
 
 @bp.route("/stock/<int:id>/delete", methods=("GET", "POST"))

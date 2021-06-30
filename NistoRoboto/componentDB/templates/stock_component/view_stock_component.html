@@ -16,7 +16,13 @@
             min="1" max="100" value="{{ per_page }}">
             <input class="pagechange" type="submit" value="Submit">
             <br>
-            {{ total }} total entries
+
+            Filter by Stock ID (leave blank for no filter): <input class="number" type="number" id="stock_id" name="stock_id"
+            min="1" value="{{ session['stock_id'] }}">
+            <input class="pagechange" type="submit" value="Submit">
+            <br>
+
+            {{ total }} existing entries. {% if session['stock_id'] != None and session['stock_id'] != '' %} Filtered {{ filtercount }} entries. {% endif %}
 
      </form>
 
@@ -49,6 +55,10 @@
                   <tr>
                     <th>Units</th>
                     <td>{{ post['units'] }}</td>
+                  </tr>
+                  <tr>
+                    <th>Vol or Mass</th>
+                    <td>{{ post['volmass'] }}</td>
                   </tr>
                 </table>
 
@@ -117,11 +127,6 @@
     </form>
 
 </div>
-
-
-    {% if posts|length < 1 %}
-    <p>There are no stock components</p>
-    {% endif %}
 
 {% endblock %}
 
