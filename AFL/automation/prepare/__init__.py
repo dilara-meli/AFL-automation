@@ -1,4 +1,4 @@
-from AFL.automation.prepare.ComponentDB import ComponentDB
+from AFL.automation.prepare.PrepareDB import ComponentDB
 db = ComponentDB()
 
 from AFL.automation.prepare.Solute import Solute
