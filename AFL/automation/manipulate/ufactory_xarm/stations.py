@@ -1393,14 +1393,83 @@ class VialTurbidity(Station):
 
 
 class UVVis(VialTurbidity):
-    """Place a held vial for UV-visible measurement using independent geometry.
+    """Place and retrieve a vial at the UV-visible measurement location.
 
-    Placement, optional release, and the saved retreat route match VialTurbidity.
+    The location remains ``measure``; spectra are collected by SeabreezeUVVis.
+    Pickup restores the grip geometry saved by placement, including TCP offsets.
     Supply a calibrated config_path to replace the packaged dummy geometry.
     """
 
     config_filename = "uvvis.yaml"
     placement_operation = "UVVis placement"
+
+    def __init__(self, config_path: Optional[str] = None, *,
+                 linear_rail_position: object = _UNSET) -> None:
+        super().__init__(config_path, linear_rail_position=linear_rail_position)
+        self._pickup_attachments = {}
+
+    @station_operation
+    def place(self, arm, labware=None, location="measure", *, tcp_offset_mm=None,
+              use_labware_offset=False, approach="vertical", release=False,
+              retreat=False):
+        """Place a vial and retain its grip geometry for subsequent pickup."""
+        attachment = arm._attachment
+        result = super().place(
+            arm, labware, location, tcp_offset_mm=tcp_offset_mm,
+            use_labware_offset=use_labware_offset, approach=approach,
+            release=release, retreat=retreat,
+        )
+        if result["success"] and attachment is not None:
+            address = location.upper() if isinstance(location, str) else location
+            self._pickup_attachments[attachment.item.name] = (address, attachment)
+        return result
+
+    @station_operation
+    def pick(self, arm, labware, location="measure", *, grasp=None,
+             grasp_offset_mm=None, hold_time_s=0., approach="vertical",
+             retreat=False, force=None, speed=None):
+        """Retrieve a previously released vial using the placement approach."""
+        def perform():
+            arm._ensure_station_context_clear()
+            arm._validate_operation_flags(retreat=retreat)
+            if arm.attached_labware is not None:
+                raise ValueError("UVVis pickup requires an empty gripper")
+            address = location.upper() if isinstance(location, str) else location
+            record = arm._placements.get(labware.name)
+            saved = self._pickup_attachments.get(labware.name)
+            if (record is None or record.station is not self or record.address != address
+                    or saved is None or saved[0] != address or saved[1].item is not labware):
+                raise ValueError("UVVis pickup requires a saved placement of this vial at this location")
+            attachment = saved[1]
+            width = self._resolve_grasp_width(
+                labware, attachment.grasp if grasp is None else grasp, grasp_offset_mm)
+            pick_force, pick_speed = arm._resolve_gripper_settings(force=force, speed=speed)
+            duration = self._hold_duration(hold_time_s)
+            selected = self.resolve_approach(approach)
+            entries = self.resolve_entry_pose(selected, location=address, all_entries=True)
+            arm._gripper_gap(labware, opened=True, grasp=width)
+            entry = arm._step(
+                f"enter {self.name}", lambda: arm._enter(self, approach=selected, location=address))
+            target = arm._compose_pose(record.pose, arm._inverse_pose(attachment.tcp_to_object))
+            motion = StationMotion(
+                self, arm, entry, target, labware, record.pose, grasp=width,
+                hold_time_s=duration, force=pick_force, speed=pick_speed,
+            )
+            motion.address = address
+            motion.approach = selected
+            motion.open_gripper()
+            dx, dy, dz = motion.target_delta
+            route = []
+            for delta in ({"dx": dx}, {"dy": dy}, {"dz": dz}):
+                motion.move_relative(**delta)
+                route.append(motion.position[:3])
+            motion.grasp()
+            self._pickup_attachments.pop(labware.name)
+            return self._pause_at_endpoint(
+                arm, "UVVis pickup", motion, entries,
+                list(reversed([entry[:3], *route[:-1]])), retreat=retreat)
+
+        return arm._run_operation("UVVis pickup", perform)
 
 
 class AzentaIntelliXCapS1(Station):

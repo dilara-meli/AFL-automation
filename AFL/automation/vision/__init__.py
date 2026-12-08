@@ -1,6 +1,6 @@
 """Vision drivers and reusable image-processing helpers."""
 
-__all__ = ["ImageProcessing", "PiCameraDriver", "OT2RidingCam", "RGBCamera"]
+__all__ = ["ImageProcessing", "PiCameraDriver", "OT2RidingCam", "RGBCamera", "AmcrestNetworkCamera"]
 
 
 def __getattr__(name):
@@ -21,4 +21,9 @@ def __getattr__(name):
         from .RGBCamera import RGBCamera
 
         return RGBCamera
+    if name == "AmcrestNetworkCamera":
+        from .AmcrestNetworkCamera import AmcrestNetworkCamera
+
+        globals()[name] = AmcrestNetworkCamera
+        return AmcrestNetworkCamera
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

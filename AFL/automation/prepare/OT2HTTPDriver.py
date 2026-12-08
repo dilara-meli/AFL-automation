@@ -46,7 +46,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
 
     Examples
     --------
-    >>> driver = OT2HTTPDriver({"robot_ip": "192.168.1.50"})
+    >>> driver = OT2HTTPDriver({"robot_ip": "<OT2_HOST>"})
     >>> driver.load_labware("opentrons_96_tiprack_300ul", "1")
     >>> driver.load_instrument("p300_single", "left", ["1"])
     >>> driver.transfer("2A1", "3A1", 100)
@@ -2001,90 +2001,113 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                             f"Setting max_smallest_pipette to {self.max_smallest_pipette}"
                         )
 
-    def mix(self, volume, location, repetitions=1, **kwargs):
-        """Mix liquid in place by repeated aspirate/dispense cycles.
+    @Driver.queued()
+    def mix(self, volume, location, repetitions=1, *, aspirate_rate=None,
+            dispense_rate=None, drop_tip=False, tip_rack_offset=None, z_offset=0.0):
+        """Mix at one well without lifting between aspirate/dispense cycles.
 
-        Parameters
-        ----------
-        volume : float
-            Mix volume in microliters.
-        location : str
-            Deck location to mix.
-        repetitions : int, default=1
-            Number of aspirate/dispense cycles.
-        **kwargs
-            Reserved for future compatibility.
+        The first aspiration positions and prepares the pipette. Subsequent
+        liquid commands operate in place, with push-out disabled so the plunger
+        remains ready for the next aspiration. Rates are in uL/s and z_offset
+        is the height in millimetres above the well bottom. Keep the tip by
+        default; set drop_tip=True to discard it after all cycles succeed.
         """
-        self.log_info(f"Mixing {volume}uL {repetitions} times at {location}")
+        def positive_number(value, name):
+            try:
+                converted = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} must be finite and positive") from exc
+            if isinstance(value, bool) or not np.isfinite(converted) or converted <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+            return converted
 
-        # Verify run exists once at the start, then skip checks for all atomic commands
+        volume = positive_number(volume, "Mix volume")
+        if not isinstance(repetitions, int) or isinstance(repetitions, bool) or repetitions < 1:
+            raise ValueError("Mix repetitions must be a positive integer")
+        if not isinstance(drop_tip, bool):
+            raise ValueError("drop_tip must be a boolean")
+        if isinstance(z_offset, bool):
+            raise ValueError("Mix z_offset must be finite and nonnegative")
+        try:
+            z_offset = float(z_offset)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Mix z_offset must be finite and nonnegative") from exc
+        if not np.isfinite(z_offset) or z_offset < 0:
+            raise ValueError("Mix z_offset must be finite and nonnegative")
         self._ensure_run_exists()
-
-        # Get pipette based on volume
         pipette = self.get_pipette(volume)
-        pipette_mount = pipette["mount"]  # Get the mount from the pipette object
-
-        # Get the pipette ID
-        pipette_id = None
-        for mount, data in self.pipette_info.items():
-            if mount == pipette_mount and data:
-                pipette_id = data.get("id")
-                break
-
-        if not pipette_id:
-            raise ValueError(f"Could not find ID for pipette on {pipette_mount} mount")
-
-        # Get well location
+        mount = pipette["mount"]
+        info = self._get_active_pipette_info(mount)
+        pipette_id = info["id"]
+        if volume > float(info["max_volume"]):
+            raise ValueError("Mix volume exceeds the selected pipette capacity; mixing cannot split a cycle")
+        rates = {
+            "aspirate": positive_number(
+                info.get("aspirate_flow_rate", 150) if aspirate_rate is None else aspirate_rate,
+                "Mix aspirate rate"),
+            "dispense": positive_number(
+                info.get("dispense_flow_rate", 300) if dispense_rate is None else dispense_rate,
+                "Mix dispense rate"),
+        }
         wells = self.get_wells(location)
-        if not wells:
-            raise ValueError("Invalid location")
-
+        if len(wells) != 1:
+            raise ValueError("Mix location must resolve to exactly one well")
         well = wells[0]
-
-        # Pick up tip if needed
+        offset = self._resolve_tip_rack_offset(tip_rack_offset, mount=mount)
+        if self.has_tip:
+            if self.last_pipette is None:
+                raise RuntimeError("Cannot mix because the attached tip's pipette mount is unknown")
+            if self._current_tip_is_reserved_stock_tip():
+                self.return_tip()
+            elif self.last_pipette != mount:
+                previous = self._get_active_pipette_info(self.last_pipette)
+                self._drop_tip_to_trash(previous["id"], require_trash_move=True)
         if not self.has_tip:
             self._execute_atomic_command(
-                "pickUpTip",
-                {
-                    "pipetteId": pipette_id,
-                    "pipetteMount": pipette_mount,
-                    "wellLocation": None,
-                },
-                check_run_status=False,
-            )
+                "pickUpTip", {"pipetteId": pipette_id, "pipetteMount": mount,
+                              "tipRackOffset": offset}, check_run_status=False)
             self.has_tip = True
+            self.last_pipette = mount
 
-        # Execute mix by performing repetitions of aspirate/dispense
-        for _ in range(repetitions):
-            self._execute_atomic_command(
-                "aspirate",
-                {
-                    "pipetteId": pipette_id,
-                    "volume": volume,
-                    "labwareId": well["labwareId"],
-                    "wellName": well["wellName"],
-                    "wellLocation": {
-                        "origin": "bottom",
-                        "offset": {"x": 0, "y": 0, "z": 0},
-                    },
-                },
-                check_run_status=False,
-            )
-
-            self._execute_atomic_command(
-                "dispense",
-                {
-                    "pipetteId": pipette_id,
-                    "volume": volume,
-                    "labwareId": well["labwareId"],
-                    "wellName": well["wellName"],
-                    "wellLocation": {
-                        "origin": "bottom",
-                        "offset": {"x": 0, "y": 0, "z": 0},
-                    },
-                },
-                check_run_status=False,
-            )
+        result = {
+            "success": False, "status": "mixing", "location": location,
+            "volume": volume, "repetitions": repetitions, "completed_cycles": 0,
+            "pipette_mount": mount, "pipette_id": pipette_id,
+            "well": {"labware_id": well["labwareId"], "well_name": well["wellName"]},
+            "z_offset": z_offset, "aspirate_rate": rates["aspirate"],
+            "dispense_rate": rates["dispense"], "tip_dropped": False,
+        }
+        self.log_info(f"Mixing {volume}uL {repetitions} times in place at {location}")
+        if self.data is not None:
+            self.data["mix_result"] = dict(result)
+        for cycle in range(repetitions):
+            aspirate_params = {"pipetteId": pipette_id, "volume": volume,
+                               "flowRate": rates["aspirate"]}
+            command = "aspirateInPlace"
+            if cycle == 0:
+                # Prepare the plunger above the liquid, then enter the well once.
+                command = "aspirate"
+                aspirate_params.update(
+                    labwareId=well["labwareId"], wellName=well["wellName"],
+                    wellLocation={"origin": "bottom", "offset": {"x": 0, "y": 0, "z": z_offset}})
+            try:
+                self._execute_atomic_command(command, aspirate_params, check_run_status=False)
+                self._execute_atomic_command(
+                    "dispenseInPlace", {"pipetteId": pipette_id, "volume": volume,
+                                        "flowRate": rates["dispense"], "pushOut": 0},
+                    check_run_status=False)
+            except Exception as exc:
+                raise RuntimeError(f"Mixing cycle {cycle + 1} failed: {exc}") from exc
+            result["completed_cycles"] = cycle + 1
+            if self.data is not None:
+                self.data["mix_result"] = dict(result)
+        if drop_tip:
+            self._drop_tip_to_trash(pipette_id, require_trash_move=True)
+            result["tip_dropped"] = True
+        result.update(success=True, status="executed")
+        if self.data is not None:
+            self.data["mix_result"] = dict(result)
+        return result
 
     def transfer(
         self,
@@ -4496,8 +4519,12 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 location = f"{slot}{well_name}"
         return location in set(self.config.get("reserved_stock_tips", []))
 
-    def _drop_tip_to_trash(self, pipette_id):
-        """Drop the current tip into trash and clear local tracking."""
+    def _drop_tip_to_trash(self, pipette_id, *, require_trash_move=False):
+        """Drop the current tip into trash and clear local tracking.
+
+        require_trash_move prevents discarding a mixing tip at the sample well
+        when the move to trash fails.
+        """
         try:
             self._execute_atomic_command(
                 "moveToAddressableAreaForDropTip",
@@ -4509,6 +4536,8 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 check_run_status=False,
             )
         except Exception as exc:
+            if require_trash_move:
+                raise RuntimeError("Cannot discard the mixing tip because movement to trash failed") from exc
             self.log_warning(
                 "Explicit fixed-trash move unavailable; falling back to "
                 f"dropTipInPlace only. Error: {exc}"

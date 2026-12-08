@@ -146,6 +146,129 @@ def _configured_driver():
     return driver
 
 
+def test_mix_uses_native_in_place_commands_with_valid_payloads_and_one_tip():
+    from opentrons.protocol_engine.commands.aspirate import AspirateParams
+    from opentrons.protocol_engine.commands.aspirate_in_place import AspirateInPlaceParams
+    from opentrons.protocol_engine.commands.dispense_in_place import DispenseInPlaceParams
+
+    driver = _configured_driver()
+    result = driver.mix(300, "3A1", repetitions=3, drop_tip=True, z_offset=1.5)
+    commands = driver.executed_commands
+    fluid = [(command, params) for command, params in commands
+             if command in {"aspirate", "aspirateInPlace", "dispenseInPlace"}]
+    assert [command for command, _ in fluid] == ["aspirate", "dispenseInPlace"] + ["aspirateInPlace", "dispenseInPlace"] * 2
+    models = {"aspirate": AspirateParams, "aspirateInPlace": AspirateInPlaceParams,
+              "dispenseInPlace": DispenseInPlaceParams}
+    for command, params in fluid:
+        models[command].model_validate(params)
+        assert params["volume"] == 300
+        assert params["flowRate"] == (150 if command.startswith("aspirate") else 300)
+        if command == "dispenseInPlace":
+            assert params["pushOut"] == 0
+    indices = [index for index, (command, _) in enumerate(commands)
+               if command in {"aspirate", "aspirateInPlace", "dispenseInPlace"}]
+    first, last = indices[0], indices[-1]
+    assert commands[first:last + 1] == fluid
+    assert fluid[0][1]["wellLocation"] == {"origin": "bottom", "offset": {"x": 0, "y": 0, "z": 1.5}}
+    assert sum(command == "pickUpTip" for command, _ in commands) == 1
+    assert commands[-2][0] == "moveToAddressableAreaForDropTip"
+    assert commands[-1][0] == "dropTipInPlace"
+    assert result["success"] is True and result["completed_cycles"] == 3
+    assert result["tip_dropped"] is True and driver.has_tip is False
+    assert driver.config["available_tips"]["left"] == [("tiprack-left", "A2")]
+
+
+def test_mix_overrides_rates_without_changing_defaults_and_reuses_same_mount_tip():
+    driver = _configured_driver()
+    first = driver.mix(50, "3A1", aspirate_rate=45, dispense_rate=75)
+    second = driver.mix(50, "3A1", repetitions=2)
+    assert first["aspirate_rate"] == 45 and first["dispense_rate"] == 75
+    assert second["aspirate_rate"] == 150 and second["dispense_rate"] == 300
+    assert first["tip_dropped"] is second["tip_dropped"] is False
+    assert driver.has_tip is True and driver.last_pipette == "left"
+    assert sum(command == "pickUpTip" for command, _ in driver.executed_commands) == 1
+    assert not any(command == "dropTipInPlace" for command, _ in driver.executed_commands)
+
+
+@pytest.mark.parametrize("options", [
+    {"volume": 0}, {"volume": -1}, {"volume": float("nan")}, {"volume": True},
+    {"volume": 301}, {"repetitions": 0}, {"repetitions": 1.5}, {"repetitions": True},
+    {"aspirate_rate": 0}, {"dispense_rate": float("inf")}, {"drop_tip": "yes"},
+    {"z_offset": -1}, {"z_offset": True},
+])
+def test_mix_rejects_invalid_requests_before_tip_pickup(options):
+    driver = _configured_driver()
+    kwargs = {"volume": 50, "location": "3A1", **options}
+    with pytest.raises(ValueError):
+        driver.mix(**kwargs)
+    assert driver.executed_commands == []
+    assert driver.has_tip is False
+
+
+def test_mix_failure_preserves_completed_cycle_count_and_stops_before_tip_disposal():
+    driver = _configured_driver()
+    execute = driver._execute_atomic_command
+
+    def fail_second_aspiration(command, params, **kwargs):
+        if command == "aspirateInPlace":
+            raise RuntimeError("aspiration failed")
+        return execute(command, params, **kwargs)
+
+    driver._execute_atomic_command = fail_second_aspiration
+    with pytest.raises(RuntimeError, match="Mixing cycle 2 failed"):
+        driver.mix(50, "3A1", repetitions=3, drop_tip=True)
+    assert driver.data["mix_result"]["completed_cycles"] == 1
+    assert driver.data["mix_result"]["success"] is False
+    assert driver.has_tip is True
+    assert not any(command == "dropTipInPlace" for command, _ in driver.executed_commands)
+
+
+def test_mix_never_discards_a_tip_in_the_sample_when_trash_movement_fails():
+    driver = _configured_driver()
+    execute = driver._execute_atomic_command
+
+    def fail_trash_move(command, params, **kwargs):
+        if command == "moveToAddressableAreaForDropTip":
+            raise RuntimeError("trash move failed")
+        return execute(command, params, **kwargs)
+
+    driver._execute_atomic_command = fail_trash_move
+    with pytest.raises(RuntimeError, match="movement to trash failed"):
+        driver.mix(50, "3A1", drop_tip=True)
+    assert driver.has_tip is True
+    assert not any(command == "dropTipInPlace" for command, _ in driver.executed_commands)
+
+
+def test_mix_returns_reserved_stock_tip_before_picking_up_a_mixing_tip():
+    driver = _configured_driver()
+    driver.pickup_tip("1A1")
+    driver.current_tip["location"] = "1A1"
+    driver.config["reserved_stock_tips"] = ["1A1"]
+    result = driver.mix(50, "3A1", drop_tip=True)
+    assert result["success"] is True
+    pickups = [params for command, params in driver.executed_commands if command == "pickUpTip"]
+    assert [params["wellName"] for params in pickups] == ["A1", "A2"]
+    assert ("tiprack-left", "A1") in driver.config["available_tips"]["left"]
+
+
+def test_mix_changes_pipette_mount_without_reusing_the_other_pipettes_tip():
+    driver = _configured_driver()
+    driver.hardware_pipettes["right"] = _pipette_info("right", "right-id", min_volume=1, max_volume=20)
+    driver.config["loaded_instruments"]["right"] = {
+        "name": "p20_single", "pipette_id": "right-id", "tip_racks": ["tiprack-right"],
+    }
+    driver.config["loaded_labware"]["2"] = ("tiprack-right", "tiprack", {"definition": {"wells": {"A1": {}}}})
+    driver.config["available_tips"]["right"] = [("tiprack-right", "A1")]
+    driver._update_pipettes()
+    driver.mix(10, "3A1")
+    result = driver.mix(100, "3A1")
+    assert result["pipette_mount"] == driver.last_pipette == "left"
+    drops = [params for command, params in driver.executed_commands if command == "dropTipInPlace"]
+    assert drops == [{"pipetteId": "right-id"}]
+    pickups = [params for command, params in driver.executed_commands if command == "pickUpTip"]
+    assert [params["pipetteId"] for params in pickups] == ["right-id", "left-id"]
+
+
 def _custom_labware_def(
     z_value=6.1,
     *,
