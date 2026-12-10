@@ -7,7 +7,11 @@ from flask import render_template
 from tiled.client import from_uri
 from tiled.queries import Contains, In
 
-from AFL.automation.shared.tiled import TiledConfigurationError, resolve_tiled_config
+from AFL.automation.shared.tiled import (
+    TiledConfigurationError,
+    prepare_tiled_dataset,
+    resolve_tiled_config,
+)
 
 
 class DriverWebAppsMixin:
@@ -328,6 +332,7 @@ class DriverWebAppsMixin:
         dataset_to_write.attrs['meta'] = existing_meta
 
         try:
+            dataset_to_write = prepare_tiled_dataset(dataset_to_write)
             run_documents = self._get_tiled_run_documents_container(create=True)
             write_result = write_xarray_dataset(run_documents, dataset_to_write)
         except Exception as exc:

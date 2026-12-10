@@ -4,6 +4,7 @@ import json
 import os
 import tiled.client
 from tiled.client.xarray import write_xarray_dataset
+from AFL.automation.shared.tiled import prepare_tiled_dataset
 import numpy as np
 import xarray as xr
 import copy
@@ -102,6 +103,7 @@ class DataTiled(DataPacket):
                 # Update dataset attrs with DataPacket metadata
                 main_data.attrs.update(metadata)
                 # Write using native Tiled xarray support
+                main_data = prepare_tiled_dataset(main_data)
                 write_xarray_dataset(run_document_container, main_data, key=entry_uuid)
             elif 'main_array' in self._dict().keys():
                 main_data = copy.deepcopy(self._dict()['main_array'])
@@ -124,6 +126,7 @@ class DataTiled(DataPacket):
                 # Update dataset attrs with DataPacket metadata
                 dataset.attrs.update(metadata)
                 # Write using native Tiled xarray support
+                dataset = prepare_tiled_dataset(dataset)
                 write_xarray_dataset(run_document_container, dataset, key=entry_uuid)
             elif 'main_dataframe' in self._dict().keys():
                 main_data = copy.deepcopy(self._dict()['main_dataframe'])

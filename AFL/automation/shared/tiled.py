@@ -1,5 +1,6 @@
 """Shared helpers for resolving and connecting to an AFL Tiled service."""
 
+import copy
 import datetime
 import json
 import os
@@ -8,6 +9,35 @@ from pathlib import Path
 
 class TiledConfigurationError(RuntimeError):
     """Raised when an AFL global configuration lacks a usable Tiled server."""
+
+
+def prepare_tiled_dataset(dataset):
+    """Return an upload copy with empty arrays described in metadata.
+
+    Some Tiled/Zarr combinations reject zero-length physical chunks. Empty
+    data variables and coordinates are omitted from the upload, with their
+    dimensions, shape, dtype, and attributes retained in
+    ``afl_omitted_empty_variables``. Nonempty arrays and the caller's dataset
+    are preserved.
+    """
+    empty = {
+        name: {
+            "dims": list(variable.dims),
+            "shape": list(variable.shape),
+            "dtype": str(variable.dtype),
+            "coordinate": name in dataset.coords,
+            "attrs": copy.deepcopy(variable.attrs),
+        }
+        for name, variable in dataset.variables.items()
+        if variable.size == 0
+    }
+    upload = dataset.drop_vars(list(empty)).copy(deep=False)
+    upload.attrs = copy.deepcopy(dataset.attrs)
+    if empty:
+        declarations = dict(upload.attrs.get("afl_omitted_empty_variables", {}))
+        declarations.update(empty)
+        upload.attrs["afl_omitted_empty_variables"] = declarations
+    return upload
 
 
 def get_afl_home(afl_home=None) -> Path:
