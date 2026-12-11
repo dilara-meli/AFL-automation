@@ -710,14 +710,16 @@ def test_enqueue_panel_measurement_stamps_mode_specific_metadata(monkeypatch, dr
     assert root.calls[0][3] == 'sine'
 
 
-def test_gamry_dataset_can_be_written_to_tiled(monkeypatch, driver):
+@pytest.mark.parametrize('mode, measurement_type', [('dpv', 'differential_pulse_voltammetry'), ('swv', 'square_wave_voltammetry')])
+@pytest.mark.parametrize('extended_data', [False, True])
+def test_gamry_dataset_can_be_written_to_tiled(monkeypatch, driver, mode, measurement_type, extended_data):
     root = FakeBridgeRoot(
         responses={
             'run_measurement': {
                 'status': 'ok',
                 'result': {
                     'mode': 'run_measurement',
-                    'measurement_type': 'differential_pulse_voltammetry',
+                    'measurement_type': measurement_type,
                     'x_key': 'potential',
                     'y_key': 'current',
                     'x_source': 'potential',
@@ -738,13 +740,23 @@ def test_gamry_dataset_can_be_written_to_tiled(monkeypatch, driver):
             }
         }
     )
+    native = {
+        'point': [10, 11], 'time': [0.04, 0.08], 'vstep': [0.025, 0.03],
+        'idif': [0.06, 0.08], 'im': [0.01, 0.02], 'ifwd': [0.1, 0.2],
+        'irev': [0.04, 0.12], 'ach': [0.0, 0.0], 'vfwd': [0.05, 0.055],
+        'vrev': [0.0, 0.005], 'vsig': [-1.025, -1.023], 'ie_range': [3, 3],
+        'overload': [0, 0], 'stop_test': [0, 0], 'temp': [25.0, 25.1],
+    }
+    if mode == 'swv':
+        from AFL.automation.instrument.Gamry.gamry_worker import _process_swv_data
+        root.responses['run_measurement']['result']['data'] = _process_swv_data(native, extended_data=extended_data)
     connection = FakeBridgeConnection(root)
 
     monkeypatch.setattr(driver, '_ensure_service', lambda: None)
     monkeypatch.setattr(driver, '_get_bridge_connection', lambda: connection)
     driver.data = DataPacket()
     driver.set_sample('electrode-sample', sample_uuid='SAM-ECHEM-003')
-    dataset = driver.runDPV()
+    dataset = driver.runSWV(extended_data=extended_data) if mode == 'swv' else driver.runDPV()
 
     class MockTiledContainer:
         def __init__(self, key, metadata=None):
@@ -786,10 +798,29 @@ def test_gamry_dataset_can_be_written_to_tiled(monkeypatch, driver):
 
     assert captured['client'] is mock_client.containers['run_documents']
     assert captured['key'] == 'QD-GAMRY-001'
-    assert captured['dataset'].attrs['measurement_type'] == 'differential_pulse_voltammetry'
+    assert captured['dataset'].attrs['measurement_type'] == measurement_type
     assert captured['dataset'].attrs['sample_uuid'] == 'SAM-ECHEM-003'
     assert captured['dataset'].attrs['parameters']['dpv_diff_point_count'] == 2
     assert captured['dataset'].attrs['meta']['return_val'] == 'xarray.Dataset'
+
+
+    written = captured['dataset']
+    if mode == 'swv' and extended_data:
+        assert set(written.data_vars) == {'potential', 'current'} | (set(native) - {'point'})
+        for name, values in native.items():
+            assert written[name].values.tolist() == values
+        assert written['current'].values.tolist() == native['idif']
+        assert written['potential'].values.tolist() == native['vsig']
+        assert written['im'].values.tolist() != native['idif']
+        assert written['ie_range'].dtype.kind == 'i'
+        assert written['vfwd'].attrs['units'] == 'V'
+        assert written['ifwd'].attrs['units'] == 'A'
+    elif mode == 'swv':
+        assert set(written.data_vars) == {'potential', 'current', 'time'}
+        assert written['potential'].values.tolist() == native['vsig']
+        assert written['current'].values.tolist() == native['idif']
+    else:
+        assert set(written.data_vars) == {'potential', 'current'}
 
 
 def test_run_measurement_now_serializes_non_cv_result(monkeypatch, driver):
@@ -912,7 +943,8 @@ def test_derive_dpv_trace_uses_native_cpivcurve_columns():
     assert np.allclose(derived['applied_signal'], [-0.975006, -0.970007])
 
 
-def test_collect_dpv_uses_restored_signal_order_and_voltage_guard():
+@pytest.mark.parametrize('noise_rejection', [True, False])
+def test_collect_dpv_uses_restored_signal_order_and_voltage_guard(noise_rejection):
     class FakeCurve:
         def __init__(self, pstat, point_count):
             self.point_count = point_count
@@ -1040,7 +1072,7 @@ def test_collect_dpv_uses_restored_signal_order_and_voltage_guard():
             'pulse_size': 0.025,
             'sample_period': 0.5,
             'pulse_time': 0.1,
-            'noise_rejection': True,
+            'noise_rejection': noise_rejection,
             'irange_mode': 'fixed',
             'max_current': 0.3,
             'current_range_mode': 'auto',
@@ -1088,7 +1120,8 @@ def test_collect_dpv_uses_restored_signal_order_and_voltage_guard():
     assert fixed_result['parameters']['noise_rejection'] is False
     assert fixed_result['parameters']['irange_mode'] == 'auto'
     assert fixed_result['parameters']['max_current'] == pytest.approx(0.45)
-    assert fixed_result['parameters']['drop_knock_enabled'] is True
+    assert fixed_result['parameters']['drop_knock_enabled'] is False
+    assert fixed_pstat.signal_args[12:15] == (False, 0.0, False)
 
     manual_pstat = FakePstat('PSTAT')
     manual_result = collect_dpv(
@@ -1102,16 +1135,21 @@ def test_collect_dpv_uses_restored_signal_order_and_voltage_guard():
             'pulse_size': 0.025,
             'sample_period': 0.5,
             'pulse_time': 0.1,
-            'noise_rejection': True,
+            'noise_rejection': noise_rejection,
             'irange_mode': 'fixed',
             'max_current': 0.45,
+            'drop_knock_enabled': True,
+            'drop_knock_duration': 0.02,
+            'drop_knock_polarity': True,
             'current_range_mode': 'auto',
         },
     )
 
     assert manual_pstat.ierange_mode is False
     assert manual_pstat.ie_range == pytest.approx(0.45)
-    assert manual_result['parameters']['drop_knock_enabled'] is False
+    assert manual_result['parameters']['drop_knock_enabled'] is True
+    assert manual_pstat.signal_args[12:15] == (True, 0.02, True)
+    assert manual_pstat.signal_args[11] == auto_pstat.signal_args[11]
 
     with pytest.raises(ValueError, match='hard limit'):
         collect_dpv(
@@ -1125,7 +1163,7 @@ def test_collect_dpv_uses_restored_signal_order_and_voltage_guard():
                 'pulse_size': 0.025,
                 'sample_period': 0.5,
                 'pulse_time': 0.1,
-                'noise_rejection': True,
+                'noise_rejection': noise_rejection,
                 'irange_mode': 'fixed',
                 'max_current': 0.3,
                 'current_range_mode': 'auto',
@@ -1225,7 +1263,7 @@ def test_collect_dpv_returns_derived_trace_without_text_exports(monkeypatch):
     assert result['measurement_type'] == 'differential_pulse_voltammetry'
     assert result['data'] == {
         'potential': [-1.0, -0.995],
-        'current': pytest.approx([0.05333333333333333, 0.07]),
+        'current': pytest.approx([0.06, 0.07]),
     }
     assert result['parameters']['dpv_diff_point_count'] == 2
     assert 'text_export_path' not in result['parameters']
@@ -1246,7 +1284,7 @@ def test_calculate_dpv_differential_current_uses_in_memory_raw_data():
     assert differential['skipped_cycles'] == 0
     assert differential['cycle_index'] == [0, 1]
     assert differential['voltage_v'] == [-1.0, -0.995]
-    assert differential['diff_current_a'] == pytest.approx([0.05333333333333333, 0.07])
+    assert differential['diff_current_a'] == pytest.approx([0.06, 0.07])
 
 
 def test_summarize_dpv_timing_reports_observed_cycle_rate():
@@ -1262,3 +1300,220 @@ def test_summarize_dpv_timing_reports_observed_cycle_rate():
     assert summary['observed_cycle_time'] == pytest.approx(1.4)
     assert summary['observed_cycles_per_second'] == pytest.approx(1.0 / 1.4)
     assert summary['cycle_completion_ratio'] == pytest.approx(3.0 / 200.0)
+
+
+@pytest.mark.parametrize('duration, enabled', [(-0.01, False), (float('nan'), False), (float('inf'), True), (0.0, True)])
+def test_collect_dpv_rejects_invalid_drop_knock_duration(duration, enabled):
+    with pytest.raises(ValueError, match='drop-knock duration'):
+        collect_dpv(SimpleNamespace(), 'PSTAT', 'test', {
+            'initial_voltage': -1.0, 'final_voltage': 0.0,
+            'step_size': 0.005, 'pulse_size': 0.025,
+            'sample_period': 0.5, 'pulse_time': 0.1,
+            'drop_knock_enabled': enabled, 'drop_knock_duration': duration,
+        })
+
+
+def test_dpv_worker_dispatch_preserves_drop_knock_controls(monkeypatch):
+    from AFL.automation.instrument.Gamry import gamry_worker
+    parameters = {'drop_knock_enabled': True, 'drop_knock_duration': 0.02,
+                  'drop_knock_polarity': True}
+    monkeypatch.setattr(gamry_worker, 'collect_dpv', lambda tkp, name, process, params: params)
+    assert gamry_worker.run_measurement(None, 'PSTAT', 'test', 'dpv', parameters) == parameters
+
+
+@pytest.mark.parametrize('pulse_time', [0.1, 0.2])
+def test_dpv_output_averages_final_twenty_percent_of_each_interval(pulse_time):
+    # Two cycles at the configured 1 kHz acquisition rate. Linear currents
+    # make the expected means depend on every sample in each window.
+    times = np.arange(1000) / 1000.0
+    current = np.arange(1000, dtype=float)
+    differential = _calculate_dpv_differential_current(
+        {'time': times, 'vf': np.full(1000, -1.0), 'im': current},
+        cycle_time=0.5, pulse_time=pulse_time,
+    )
+    baseline_end = round((0.5 - pulse_time) * 1000)
+    baseline_start = round(baseline_end * 0.8)
+    pulse_start = round((0.5 - 0.2 * pulse_time) * 1000)
+    expected = current[pulse_start:500].mean() - current[baseline_start:baseline_end].mean()
+    assert differential['point_count'] == 2
+    assert differential['skipped_cycles'] == 0
+    assert differential['diff_current_a'] == pytest.approx([expected, expected])
+
+
+def test_dpv_output_excludes_transition_samples_and_uses_time_windows():
+    differential = _calculate_dpv_differential_current(
+        {'time': [0.319, 0.32, 0.39, 0.4, 0.479, 0.48, 0.499, 0.5],
+         'vf': [-1.0] * 8,
+         'im': [999.0, 2.0, 4.0, 999.0, 999.0, 8.0, 12.0, 999.0]},
+        cycle_time=0.5, pulse_time=0.1,
+    )
+    assert differential['diff_current_a'] == pytest.approx([7.0])
+    assert differential['cycle_index'] == [0]
+    assert differential['skipped_cycles'] == 1
+
+
+@pytest.mark.parametrize('times', [[0.0, 0.2, 0.48], [0.32, 0.4, 0.45]])
+def test_dpv_output_skips_cycles_with_empty_averaging_windows(times):
+    differential = _calculate_dpv_differential_current(
+        {'time': times, 'vf': [-1.0] * 3, 'im': [1.0] * 3},
+        cycle_time=0.5, pulse_time=0.1,
+    )
+    assert differential['point_count'] == 0
+    assert differential['skipped_cycles'] == 1
+
+
+SWV_DEFAULTS = {'initial_voltage': -1.0, 'final_voltage': 0.0,
+                'step_size': 0.002, 'frequency': 25.0, 'pulse_size': 0.025}
+
+
+@pytest.mark.parametrize('extended_data', [False, True])
+def test_collect_swv_uses_native_signal_curve_and_processing(monkeypatch, extended_data):
+    from AFL.automation.instrument.Gamry import gamry_worker as worker
+    events = []
+    class Signal:
+        def acq_ctrl(self):
+            raise AssertionError('SWV must not inspect acquisition controls')
+    class Pstat:
+        def set_ctrl_mode(self, mode): events.append(('mode', mode))
+        def signal_sqwv_new(self, *args):
+            events.append(('signal', args))
+            return Signal()
+        def set_signal_sqwv(self, signal): events.append(('apply', signal))
+        def init_signal(self): pass
+        def set_cell(self, enabled): events.append(('cell', enabled))
+        def close(self): events.append(('close',))
+    class Curve:
+        def __init__(self, pstat, size): events.append(('curve', size))
+        def run(self, auto): events.append(('run', auto))
+        def running(self): return False
+        def acq_data(self):
+            # Native Idif deliberately differs from Ifwd - Irev to verify
+            # all rows reach the output unchanged, including the final endpoint.
+            data = np.zeros(501, dtype=[('vstep', 'f4'), ('ifwd', 'f4'),
+                                        ('irev', 'f4'), ('idif', 'f4'), ('vsig', 'f4'), ('time', 'f4')])
+            data['vstep'] = np.linspace(-1, 0, 501)
+            data['vsig'] = data['vstep'] - 0.025
+            data['time'] = np.arange(1, 502) * 0.04
+            data['ifwd'], data['irev'], data['idif'] = 3e-5, 1e-5, -4e-5
+            return data
+    toolkit = SimpleNamespace(Pstat=lambda name: Pstat(), SqwvCurve=Curve,
+                              PSTATMODE=1, pstat_is_valid=lambda pstat: True)
+    monkeypatch.setattr(worker, 'initialize_pstat', lambda *args: events.append(('init', args[2:])))
+    monkeypatch.setattr(worker.time, 'sleep', lambda seconds: None)
+    result = worker.run_measurement(toolkit, 'PSTAT', 'test', 'swv',
+                                   dict(SWV_DEFAULTS, current_range_mode='auto', max_current=1, extended_data=extended_data))
+    assert ('signal', (-1.0, 0.0, 0.002, 0.025, 0.04, 1)) in events
+    assert ('init', ('fixed', 0.0003)) in events
+    assert ('curve', 100000) in events
+    assert events.index(('curve', 100000)) < events.index(('signal', (-1.0, 0.0, 0.002, 0.025, 0.04, 1)))
+    assert events[-2:] == [('cell', False), ('close',)]
+    assert result['measurement_type'] == 'square_wave_voltammetry'
+    assert set(result['data']) == ({'potential', 'current', 'time', 'vstep', 'ifwd', 'irev', 'idif', 'vsig'} if extended_data else {'potential', 'current', 'time'})
+    assert len(result['data']['current']) == 501
+    assert result['data']['potential'][-1] == pytest.approx(-0.025)
+    assert result['data']['time'][-1] == pytest.approx(20.04)
+    assert result['data']['current'] == pytest.approx([-4e-5] * 501)
+    assert result['parameters']['current_source'] == 'idif'
+    assert 'native_acquisition_control' not in result['parameters']
+    assert 'expected_duration' not in result['parameters']
+    assert result['parameters']['acquisition_processing'] == 'toolkitpy_native'
+
+
+@pytest.mark.parametrize('overrides', [
+    {'frequency': 0}, {'frequency': float('nan')}, {'pulse_size': -0.01},
+    {'step_size': 0}, {'step_size': -0.002},
+    {'final_voltage': -1.0}, {'initial_voltage': -2.0},
+])
+def test_swv_rejects_invalid_parameters(overrides):
+    from AFL.automation.instrument.Gamry.gamry_worker import _normalize_swv_parameters
+    with pytest.raises(ValueError):
+        _normalize_swv_parameters(dict(SWV_DEFAULTS, **overrides))
+
+
+@pytest.mark.parametrize('data', [
+    {}, {'vsig': [], 'idif': [], 'time': []},
+    {'vsig': [-1], 'idif': [1, 2], 'time': [0.04]},
+    {'vsig': [-1], 'idif': [float('nan')], 'time': [0.04]},
+    {'vstep': [-1], 'idif': [1], 'time': [0.04]},
+])
+def test_swv_rejects_invalid_native_data(data):
+    from AFL.automation.instrument.Gamry.gamry_worker import _process_swv_data
+    with pytest.raises(ValueError):
+        _process_swv_data(data)
+
+
+def test_swv_descending_scan_accepts_capitalized_columns():
+    from AFL.automation.instrument.Gamry.gamry_worker import _process_swv_data
+    result = _process_swv_data({'Vsig': [0, -0.002, -1], 'Idif': [-2, 1, 3], 'Time': [0.04, 0.08, 0.12]})
+    assert result == {'potential': [0.0, -0.002, -1.0], 'current': [-2.0, 1.0, 3.0], 'time': [0.04, 0.08, 0.12]}
+
+
+def test_run_swv_builds_differential_dataset(monkeypatch, driver):
+    root = FakeBridgeRoot(responses={'run_measurement': {'status': 'ok', 'result': {
+        'measurement_type': 'square_wave_voltammetry', 'measurement_mode': 'swv',
+        'data': {'potential': [-1.0, -0.998], 'current': [1e-5, 2e-5]},
+    }}})
+    monkeypatch.setattr(driver, '_ensure_service', lambda: None)
+    monkeypatch.setattr(driver, '_get_bridge_connection', lambda: FakeBridgeConnection(root))
+    dataset = driver.runSWV(swv_frequency=50.0, extended_data=True)
+    assert root.calls[0][3] == 'swv'
+    assert root.calls[0][4]['frequency'] == 50.0
+    assert root.calls[0][4]['extended_data'] is True
+    assert dataset.attrs['task_name'] == 'runSWV'
+    assert dataset['current'].attrs['units'] == 'A'
+    assert dataset['potential'].attrs['units'] == 'V'
+    panel = driver._build_panel_result(dataset)
+    assert panel['attrs']['plot_variant'] == 'swv_differential'
+    assert panel['plot_data']['diff_current_a'] == [1e-5, 2e-5]
+
+
+@pytest.mark.parametrize('failure', ['data', 'invalid_instrument'])
+def test_swv_acquisition_failures_disable_cell(monkeypatch, failure):
+    from AFL.automation.instrument.Gamry import gamry_worker as worker
+    events = []
+    class Signal:
+        def acq_ctrl(self): raise NotImplementedError('Metadata unavailable')
+    pstat = SimpleNamespace(
+        set_ctrl_mode=lambda mode: None,
+        signal_sqwv_new=lambda *args: Signal(),
+        set_signal_sqwv=lambda signal: None,
+        init_signal=lambda: None,
+        set_cell=lambda enabled: events.append(('cell', enabled)),
+        close=lambda: events.append(('close',)),
+    )
+    curve = SimpleNamespace(run=lambda auto: None, running=lambda: False,
+                            acq_data=lambda: np.zeros(1, dtype=[('unexpected', 'f4')]))
+    toolkit = SimpleNamespace(Pstat=lambda name: pstat, SqwvCurve=lambda *args: curve,
+                              PSTATMODE=1,
+                              pstat_is_valid=lambda obj: failure != 'invalid_instrument')
+    monkeypatch.setattr(worker, 'initialize_pstat', lambda *args: None)
+    monkeypatch.setattr(worker.time, 'sleep', lambda seconds: None)
+    result = worker.run_measurement(toolkit, 'PSTAT', 'test', 'swv', SWV_DEFAULTS)
+    assert result['error']['type'] == {'data': 'ValueError',
+                                      'invalid_instrument': 'RuntimeError'}[failure]
+    assert events[-2:] == [('cell', False), ('close',)]
+
+
+def test_bridge_reset_reports_worker_exit_and_log_paths(monkeypatch, driver):
+    def reset_connection():
+        raise EOFError('connection reset')
+    monkeypatch.setattr(driver, '_ensure_service', lambda: None)
+    monkeypatch.setattr(driver, '_get_bridge_connection', reset_connection)
+    monkeypatch.setattr(driver, '_close_bridge_connection', lambda: None)
+    driver._service_process = SimpleNamespace(poll=lambda: -1073741819)
+    try:
+        with pytest.raises(RuntimeError) as error:
+            driver._invoke_bridge('run_measurement', {'measurement_mode': 'swv', 'parameters': {}})
+        assert '0xC0000005' in str(error.value)
+        assert 'gamry_worker.log.fault.log' in str(error.value)
+    finally:
+        driver._service_process = None
+
+
+@pytest.mark.parametrize('flag, expected', [('False', False), ('true', True), (False, False)])
+def test_swv_extended_data_defaults_and_boolean_strings(flag, expected):
+    from AFL.automation.instrument.Gamry.gamry_worker import _normalize_swv_parameters
+    parameters = _normalize_swv_parameters(dict(SWV_DEFAULTS, extended_data=flag))
+    assert parameters['extended_data'] is expected
+    assert parameters['step_time'] == 0.04
+    assert _normalize_swv_parameters(SWV_DEFAULTS)['extended_data'] is False

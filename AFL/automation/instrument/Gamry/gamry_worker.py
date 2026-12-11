@@ -1,5 +1,6 @@
 import csv
 import datetime
+import faulthandler
 import json
 import math
 import os
@@ -139,15 +140,18 @@ def _build_measurement_result_from_data(
     }
 
 
-def _calculate_dpv_differential_current(data, cycle_time, pulse_time, points_to_average=3):
+def _calculate_dpv_differential_current(data, cycle_time, pulse_time):
+    """Subtract baseline from pulse current using the final 20% of each interval.
+
+    Windows include their start and exclude their end so transition samples
+    cannot contribute to the preceding interval. Skip cycles with empty windows.
+    """
     if cycle_time <= 0:
         raise ValueError('DPV cycle time must be positive')
     if pulse_time <= 0:
         raise ValueError('DPV pulse time must be positive')
     if pulse_time >= cycle_time:
         raise ValueError('DPV pulse time must be shorter than the cycle time')
-    if points_to_average <= 0:
-        raise ValueError('DPV averaging point count must be positive')
 
     time_values = list(data.get('time', []))
     voltage_values = list(data.get('vf', data.get('potential', [])))
@@ -170,20 +174,28 @@ def _calculate_dpv_differential_current(data, cycle_time, pulse_time, points_to_
     cycle_indices = []
     skipped_cycles = 0
 
+    def in_window(timestamp, start, end):
+        # Account for floating-point arithmetic at exact window boundaries.
+        at_start = math.isclose(timestamp, start, rel_tol=0.0, abs_tol=1e-12)
+        at_end = math.isclose(timestamp, end, rel_tol=0.0, abs_tol=1e-12)
+        return (timestamp >= start or at_start) and timestamp < end and not at_end
+
     for cycle_index in range(cycle_count):
         cycle_start = cycle_index * cycle_time
         pulse_start = cycle_start + base_time
         cycle_end = (cycle_index + 1) * cycle_time
-        base_points = [index for index in range(point_total) if cycle_start <= time_values[index] < pulse_start]
-        pulse_points = [index for index in range(point_total) if pulse_start <= time_values[index] <= cycle_end]
-        if len(base_points) < points_to_average or len(pulse_points) < points_to_average:
+        base_window_start = pulse_start - 0.2 * base_time
+        pulse_window_start = cycle_end - 0.2 * pulse_time
+        base_points = [index for index in range(point_total)
+                       if in_window(time_values[index], base_window_start, pulse_start)]
+        pulse_points = [index for index in range(point_total)
+                        if in_window(time_values[index], pulse_window_start, cycle_end)]
+        if not base_points or not pulse_points:
             skipped_cycles += 1
             continue
 
-        base_slice = base_points[-points_to_average:]
-        pulse_slice = pulse_points[-points_to_average:]
-        base_average = sum(current_values[index] for index in base_slice) / float(points_to_average)
-        pulse_average = sum(current_values[index] for index in pulse_slice) / float(points_to_average)
+        base_average = sum(current_values[index] for index in base_points) / len(base_points)
+        pulse_average = sum(current_values[index] for index in pulse_points) / len(pulse_points)
         differential_voltage.append(float(voltage_values[base_points[-1]]))
         differential_current.append(float(pulse_average - base_average))
         cycle_indices.append(cycle_index)
@@ -777,7 +789,11 @@ def collect_dpv(tkp, instrument_name, process_name, parameters):
         'pulse_size': float(parameters['pulse_size']),
         'sample_period': float(parameters['sample_period']),
         'pulse_time': float(parameters['pulse_time']),
+        # Retained for compatibility; noise rejection is not implemented here.
         'noise_rejection': bool(parameters.get('noise_rejection', True)),
+        'drop_knock_enabled': bool(parameters.get('drop_knock_enabled', False)),
+        'drop_knock_duration': float(parameters.get('drop_knock_duration', 0.0)),
+        'drop_knock_polarity': bool(parameters.get('drop_knock_polarity', False)),
         'irange_mode': str(parameters.get('irange_mode', 'fixed')).lower(),
         'max_current': float(parameters.get('max_current', 0.0003)),
         'current_range_mode': str(parameters.get('current_range_mode', 'auto')),
@@ -815,9 +831,14 @@ def collect_dpv(tkp, instrument_name, process_name, parameters):
     override_a = 0.0
     enable_override_b = False
     override_b = 0.0
-    drop_knock_enabled = not normalized['noise_rejection']
-    drop_knock_duration = normalized['pulse_time'] if drop_knock_enabled else 0.0
-    drop_knock_polarity = False
+    # ToolkitPy documents these as digital-output controls, independent of averaging.
+    drop_knock_enabled = normalized['drop_knock_enabled']
+    drop_knock_duration = normalized['drop_knock_duration']
+    drop_knock_polarity = normalized['drop_knock_polarity']
+    if not math.isfinite(drop_knock_duration) or drop_knock_duration < 0:
+        raise ValueError('DPV drop-knock duration must be finite and non-negative')
+    if drop_knock_enabled and drop_knock_duration == 0:
+        raise ValueError('DPV drop-knock duration must be positive when enabled')
     dpv_current_range_limit = normalized['max_current'] if normalized['irange_mode'] == 'fixed' else None
     dpv_current_range_mode = 'auto' if normalized['irange_mode'] == 'auto' else 'fixed'
 
@@ -913,6 +934,7 @@ def collect_dpv(tkp, instrument_name, process_name, parameters):
             _log_worker_event('dpv_derived_trace_empty')
 
         differential_trace = _calculate_dpv_differential_current(raw_data, normalized['sample_period'], normalized['pulse_time'])
+        normalized['dpv_output_averaging_fraction'] = 0.2
         normalized['dpv_diff_point_count'] = int(differential_trace['point_count'])
         normalized['dpv_diff_skipped_cycles'] = int(differential_trace['skipped_cycles'])
         dpv_data = {
@@ -947,6 +969,117 @@ def collect_dpv(tkp, instrument_name, process_name, parameters):
         _log_worker_event('dpv_cleanup_complete')
 
 
+def _normalize_swv_parameters(parameters):
+    normalized = {key: float(parameters[key]) for key in (
+        'initial_voltage', 'final_voltage', 'step_size', 'frequency', 'pulse_size',
+    )}
+    if not all(math.isfinite(value) for value in normalized.values()):
+        raise ValueError('SWV parameters must be finite')
+    if normalized['frequency'] <= 0 or normalized['pulse_size'] <= 0:
+        raise ValueError('SWV frequency and pulse size must be positive')
+    span = normalized['final_voltage'] - normalized['initial_voltage']
+    step = normalized['step_size']
+    if step == 0 or span == 0 or span / step <= 0:
+        raise ValueError('SWV step size must be nonzero and point toward the final voltage')
+    for voltage in (normalized['initial_voltage'], normalized['final_voltage']):
+        _validate_voltage_limit(voltage - normalized['pulse_size'], voltage + normalized['pulse_size'])
+    step_time = 1.0 / normalized['frequency']
+    if not math.isfinite(step_time) or step_time <= 0:
+        raise ValueError('SWV frequency produces invalid timing')
+    normalized.update(
+        current_range_mode='fixed', max_current=0.0003,
+        step_time=step_time, buffer_points=100000,
+        acquisition_processing='toolkitpy_native', current_source='idif',
+        voltage_axis='vsig', extended_data=str(parameters.get('extended_data', False)).strip().lower() in {'true', '1', 'yes', 'on'},
+    )
+    return normalized
+
+
+def _process_swv_data(data, extended_data=False):
+    # ToolkitPy versions may capitalize the documented NumPy column names.
+    columns = {str(key).lower(): value for key, value in data.items()}
+    required = ('vsig', 'idif', 'time')
+    if any(key not in columns for key in required):
+        raise ValueError('SWV native data must contain vsig, idif, and time columns')
+    lengths = [len(values) for values in columns.values()] if extended_data else [len(columns[key]) for key in required]
+    if not lengths[0] or len(set(lengths)) != 1:
+        raise ValueError('SWV native columns must be nonempty and have matching lengths')
+    potential = [float(value) for value in columns['vsig']]
+    current = [float(value) for value in columns['idif']]
+    times = [float(value) for value in columns['time']]
+    if not all(math.isfinite(value) for value in potential + current + times):
+        raise ValueError('SWV native data contains non-finite values')
+    output = dict(columns) if extended_data else {}
+    output.update(potential=potential, current=current, time=times)
+    return output
+
+
+def collect_swv(tkp, instrument_name, process_name, parameters):
+    normalized = _normalize_swv_parameters(parameters)
+    _log_worker_event('swv_pstat_create_begin', instrument_name=instrument_name)
+    pstat = tkp.Pstat(instrument_name)
+    curve = None
+    signal = None
+    try:
+        _log_worker_event('swv_start', instrument_name=instrument_name, parameters=normalized)
+        _log_worker_event('swv_initialize_begin')
+        pstat.set_ctrl_mode(tkp.PSTATMODE)
+        initialize_pstat(tkp, pstat, 'fixed', normalized['max_current'])
+        _log_worker_event('swv_curve_create_begin', buffer_points=normalized['buffer_points'])
+        curve = tkp.SqwvCurve(pstat, normalized['buffer_points'])
+        _log_worker_event('swv_signal_create_begin')
+        signal = pstat.signal_sqwv_new(
+            normalized['initial_voltage'], normalized['final_voltage'],
+            normalized['step_size'], normalized['pulse_size'],
+            normalized['step_time'], tkp.PSTATMODE,
+        )
+        _log_worker_event('swv_signal_created')
+        _log_worker_event('swv_signal_apply_begin')
+        pstat.set_signal_sqwv(signal)
+        _log_worker_event('swv_signal_init_begin')
+        pstat.init_signal()
+        _log_worker_event('swv_cell_enable_begin')
+        pstat.set_cell(True)
+        time.sleep(0.25)
+        _log_worker_event('swv_curve_run_begin')
+        curve.run(True)
+        _log_worker_event('swv_curve_run_returned')
+        while tkp.pstat_is_valid(pstat) and curve.running():
+            time.sleep(0.1)
+        if not tkp.pstat_is_valid(pstat):
+            raise RuntimeError('SWV potentiostat became invalid during acquisition')
+        _log_worker_event('swv_data_read_begin')
+        raw_data = _curve_data_to_lists(curve.acq_data())
+        _log_worker_event('swv_data_read_complete', keys=sorted(raw_data),
+                          lengths={key: len(value) for key, value in raw_data.items()})
+        processed = _process_swv_data(raw_data, normalized['extended_data'])
+        normalized['native_point_count'] = len(next(iter(raw_data.values())))
+        normalized['output_point_count'] = len(processed['current'])
+        _log_worker_event('swv_complete', parameters=normalized)
+        return {
+            'mode': 'run_measurement', 'measurement_mode': 'swv',
+            'measurement_type': 'square_wave_voltammetry',
+            'x_key': 'potential', 'y_key': 'current',
+            'x_source': 'potential', 'y_source': 'current',
+            'instrument_name': instrument_name, 'process_name': process_name,
+            'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            'parameters': normalized, 'data': processed,
+        }
+    except Exception as exc:
+        _log_worker_event('swv_exception', error_type=exc.__class__.__name__, message=str(exc),
+                          traceback=traceback.format_exc())
+        raise
+    finally:
+        _log_worker_event('swv_cleanup_begin')
+        if signal is not None:
+            del signal
+        if curve is not None:
+            del curve
+        release_pstat(tkp, pstat)
+        del pstat
+        _log_worker_event('swv_cleanup_complete')
+
+
 def run_measurement(tkp, instrument_name, process_name, measurement_mode, parameters):
     mode = str(measurement_mode).lower()
     expected_keys_by_mode = {
@@ -967,7 +1100,9 @@ def run_measurement(tkp, instrument_name, process_name, measurement_mode, parame
             'initial_voltage', 'final_voltage', 'step_size', 'pulse_size',
             'sample_period', 'pulse_time', 'noise_rejection', 'irange_mode',
             'max_current', 'current_range_mode',
+            'drop_knock_enabled', 'drop_knock_duration', 'drop_knock_polarity',
         ],
+        'swv': ['initial_voltage', 'final_voltage', 'step_size', 'frequency', 'pulse_size', 'extended_data'],
     }
     if mode not in expected_keys_by_mode:
         raise ValueError(f'Unsupported measurement mode: {measurement_mode}')
@@ -996,6 +1131,8 @@ def run_measurement(tkp, instrument_name, process_name, measurement_mode, parame
             return collect_chronoamperometry(tkp, instrument_name, process_name, normalized_parameters)
         if mode == 'sine':
             return collect_sine(tkp, instrument_name, process_name, normalized_parameters)
+        if mode == 'swv':
+            return collect_swv(tkp, instrument_name, process_name, normalized_parameters)
         return collect_dpv(tkp, instrument_name, process_name, normalized_parameters)
     except Exception as exc:
         return {
@@ -1130,6 +1267,15 @@ class GamryBridgeService(_RpycServiceBase):
 
 def serve(host, port, process_name):
     _, threaded_server_cls = _require_rpyc()
+    # Keep the file open for the worker lifetime. Native ToolkitPy faults can
+    # terminate Python before ordinary exception handling or event logging runs.
+    fault_log = None
+    if WORKER_LOG_PATH:
+        try:
+            fault_log = open(WORKER_LOG_PATH + '.fault.log', 'a', encoding='utf-8')
+            faulthandler.enable(file=fault_log, all_threads=True)
+        except Exception as exc:
+            _log_worker_event('worker_fault_logging_unavailable', message=str(exc))
     tkp = _require_toolkitpy()
 
     _log_worker_event('worker_serve_start', host=host, port=port, process_name=process_name, python_executable=sys.executable)

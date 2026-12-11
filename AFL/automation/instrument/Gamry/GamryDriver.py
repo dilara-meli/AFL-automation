@@ -60,7 +60,7 @@ class GamryDriver(Driver):
         result = client.wait(target_uuid=task_uuid)
         dataset = client.retrieve_obj(task_uuid)
 
-    ``runCV``, ``runCA``, ``runSine``, and ``runDPV`` are queued operations;
+    ``runCV``, ``runCA``, ``runSine``, ``runDPV``, and ``runSWV`` are queued operations;
     use ``connectInstrument`` and status methods only for short setup checks.
     """
     defaults = {}
@@ -111,8 +111,18 @@ class GamryDriver(Driver):
     defaults['dpv_sample_period'] = 0.5
     defaults['dpv_pulse_time'] = 0.1
     defaults['dpv_noise_rejection'] = True
+    defaults['dpv_drop_knock_enabled'] = False
+    defaults['dpv_drop_knock_duration'] = 0.0
+    defaults['dpv_drop_knock_polarity'] = False
     defaults['dpv_irange_mode'] = 'fixed'
     defaults['dpv_max_current'] = 0.0003
+    # Native square-wave stripping voltammetry settings.
+    defaults['swv_initial_voltage'] = -1.0
+    defaults['swv_final_voltage'] = 0.0
+    defaults['swv_step_size'] = 0.002
+    defaults['swv_frequency'] = 25.0
+    defaults['swv_pulse_size'] = 0.025
+    defaults['extended_data'] = False
     static_dirs = {
         'gamry_panel_assets': pathlib.Path(__file__).parent.parent.parent / 'apps' / 'gamry_panel',
     }
@@ -175,10 +185,21 @@ class GamryDriver(Driver):
                 'pulse_size': cls._quickbar_param('Pulse Size E (V)', 'float', config['dpv_pulse_size']),
                 'sample_period': cls._quickbar_param('Sample Period (s)', 'float', config['dpv_sample_period']),
                 'pulse_time': cls._quickbar_param('Pulse Time (s)', 'float', config['dpv_pulse_time']),
-                'noise_rejection': cls._quickbar_param('Noise Rejection', 'bool', config['dpv_noise_rejection']),
+                'drop_knock_enabled': cls._quickbar_param('Drop-knock Enabled', 'bool', config['dpv_drop_knock_enabled']),
+                'drop_knock_duration': cls._quickbar_param('Drop-knock Duration (s)', 'float', config['dpv_drop_knock_duration']),
+                'drop_knock_polarity': cls._quickbar_param('Drop-knock Polarity', 'bool', config['dpv_drop_knock_polarity']),
                 'irange_mode': cls._quickbar_param('I/E Range Mode', 'text', config['dpv_irange_mode']),
                 'max_current': cls._quickbar_param('Max Current (A)', 'float', config['dpv_max_current']),
                 'current_range_mode': cls._quickbar_param('Current Range Mode', 'text', config['current_range_mode']),
+            }
+        if mode == 'swv':
+            return {
+                'initial_voltage': cls._quickbar_param('Initial E (V)', 'float', config['swv_initial_voltage']),
+                'final_voltage': cls._quickbar_param('Final E (V)', 'float', config['swv_final_voltage']),
+                'step_size': cls._quickbar_param('Step Size (V)', 'float', config['swv_step_size']),
+                'frequency': cls._quickbar_param('Frequency (Hz)', 'float', config['swv_frequency']),
+                'pulse_size': cls._quickbar_param('Pulse Amplitude (V)', 'float', config['swv_pulse_size']),
+                'extended_data': cls._quickbar_param('Extended Data', 'bool', config['extended_data']),
             }
         raise ValueError(f'Unsupported quickbar mode: {mode}')
 
@@ -500,6 +521,13 @@ class GamryDriver(Driver):
         instrument_name: Optional[str] = None,
         **kwargs,
     ):
+        """Run stripping DPV with optional digital drop-knock output.
+
+        Set ``dpv_drop_knock_enabled=True`` and a positive
+        ``dpv_drop_knock_duration`` in seconds to enable the output.
+        ``dpv_drop_knock_polarity`` maps directly to ToolkitPy's polarity flag.
+        The legacy ``dpv_noise_rejection`` parameter has no acquisition effect.
+        """
         return self.runMeasurement(
             measurement_mode='dpv',
             instrument_name=instrument_name,
@@ -507,6 +535,20 @@ class GamryDriver(Driver):
             task_name='runDPV',
             step_name='dpv',
             **kwargs,
+        )
+
+    @Driver.quickbar(qb={'button_text': 'Run square-wave stripping voltammetry', 'params': {}})
+    @Driver.queued()
+    def runSWV(self, instrument_name: Optional[str] = None, **kwargs):
+        """Run native SWV; pulse size is amplitude about the staircase voltage.
+
+        Native vsig/idif/time rows are returned without endpoint filtering.
+        Set extended_data=True to include every native column.
+        The current range is always fixed using 0.0003 A.
+        """
+        return self.runMeasurement(
+            measurement_mode='swv', instrument_name=instrument_name,
+            return_data=True, task_name='runSWV', step_name='swv', **kwargs,
         )
 
     @Driver.unqueued()
@@ -522,12 +564,14 @@ class GamryDriver(Driver):
             'ca': 'enqueuePanelMeasurement',
             'sine': 'enqueuePanelMeasurement',
             'dpv': 'enqueuePanelMeasurement',
+            'swv': 'enqueuePanelMeasurement',
         }
         step_name_by_mode = {
             'cv': 'panel_cv',
             'ca': 'panel_ca',
             'sine': 'panel_sine',
             'dpv': 'panel_dpv',
+            'swv': 'panel_swv',
         }
         return self.runMeasurement(
             measurement_mode=mode,
@@ -577,8 +621,17 @@ class GamryDriver(Driver):
         dpv_sample_period: Optional[float] = None,
         dpv_pulse_time: Optional[float] = None,
         dpv_noise_rejection: Optional[bool] = None,
+        dpv_drop_knock_enabled: Optional[bool] = None,
+        dpv_drop_knock_duration: Optional[float] = None,
+        dpv_drop_knock_polarity: Optional[bool] = None,
         dpv_irange_mode: Optional[str] = None,
         dpv_max_current: Optional[float] = None,
+        swv_initial_voltage: Optional[float] = None,
+        swv_final_voltage: Optional[float] = None,
+        swv_step_size: Optional[float] = None,
+        swv_frequency: Optional[float] = None,
+        swv_pulse_size: Optional[float] = None,
+        extended_data: Optional[bool] = None,
         **kwargs,
     ):
         updates = {}
@@ -618,6 +671,12 @@ class GamryDriver(Driver):
             'dpv_sample_period': dpv_sample_period,
             'dpv_pulse_time': dpv_pulse_time,
             'dpv_max_current': dpv_max_current,
+            'swv_initial_voltage': swv_initial_voltage,
+            'swv_final_voltage': swv_final_voltage,
+            'swv_step_size': swv_step_size,
+            'swv_frequency': swv_frequency,
+            'swv_pulse_size': swv_pulse_size,
+            'dpv_drop_knock_duration': dpv_drop_knock_duration,
         }
         for key, value in numeric_fields.items():
             if value is not None:
@@ -628,8 +687,14 @@ class GamryDriver(Driver):
         for key, value in integer_fields.items():
             if value is not None:
                 updates[key] = int(value)
+        if extended_data is not None:
+            updates['extended_data'] = str(extended_data).strip().lower() in {'true', '1', 'yes', 'on'}
         if dpv_noise_rejection is not None:
             updates['dpv_noise_rejection'] = bool(dpv_noise_rejection)
+        if dpv_drop_knock_enabled is not None:
+            updates['dpv_drop_knock_enabled'] = bool(dpv_drop_knock_enabled)
+        if dpv_drop_knock_polarity is not None:
+            updates['dpv_drop_knock_polarity'] = bool(dpv_drop_knock_polarity)
         if current_range_mode is not None:
             updates['current_range_mode'] = str(current_range_mode)
         if dpv_irange_mode is not None:
@@ -842,7 +907,16 @@ class GamryDriver(Driver):
             response = self._coerce_bridge_value(response)
         except Exception as exc:
             self._close_bridge_connection()
-            raise RuntimeError(f'Gamry bridge request failed: {exc}') from exc
+            details = ''
+            process = self._service_process
+            if process is not None:
+                exit_code = process.poll()
+                if exit_code is not None:
+                    details += f' Worker exited with code {exit_code} (0x{exit_code & 0xFFFFFFFF:08X}).'
+            if isinstance(exc, (EOFError, ConnectionError)):
+                log_path = self._worker_log_path()
+                details += f' Worker event log: {log_path}; native fault log: {log_path}.fault.log.'
+            raise RuntimeError(f'Gamry bridge request failed: {exc}.{details}') from exc
 
         if response.get('status') != 'ok':
             error = response.get('error', {})
@@ -913,6 +987,8 @@ class GamryDriver(Driver):
 
         ds = xr.Dataset(attrs=self._sanitize_dataset_attrs(attrs))
         ds['point'] = ('point', point_index)
+        if measurement_type == 'square_wave_voltammetry' and 'point' in data:
+            ds['point'] = ('point', np.asarray(data['point']))
         if x_values.size:
             ds[x_key] = ('point', x_values[:point_count])
         if y_values.size:
@@ -927,6 +1003,9 @@ class GamryDriver(Driver):
             ('im', 'current'),
             ('current', 'current'),
         ):
+            if measurement_type == 'square_wave_voltammetry' and source_name in {'vf', 'im'}:
+                # Preserve native channels separately from the vstep/idif aliases.
+                continue
             values = data.get(source_name)
             if values is None:
                 continue
@@ -939,12 +1018,23 @@ class GamryDriver(Driver):
             if source_name in reserved_names:
                 continue
             try:
-                array = np.asarray(values, dtype=float)
+                array = np.asarray(values, dtype=None if measurement_type == 'square_wave_voltammetry' else float)
             except (TypeError, ValueError):
                 continue
             if array.size == point_count:
                 ds[source_name] = ('point', array[:point_count])
 
+        if measurement_type == 'square_wave_voltammetry':
+            ds['potential'].attrs.update(units='V', source='vsig')
+            ds['current'].attrs.update(units='A', long_name='Native SWV differential current', source='idif')
+            for name in ('vstep', 'vfwd', 'vrev', 'vsig'):
+                if name in ds:
+                    ds[name].attrs['units'] = 'V'
+            for name in ('idif', 'ifwd', 'irev', 'im'):
+                if name in ds:
+                    ds[name].attrs['units'] = 'A'
+            if 'time' in ds:
+                ds['time'].attrs['units'] = 's'
         return ds
 
     def _quickbar_snapshot(self) -> Dict[str, Dict[str, Dict[str, Any]]]:
@@ -953,6 +1043,7 @@ class GamryDriver(Driver):
             'runCA': self._quickbar_params_from_config(self.config, 'ca'),
             'runSine': self._quickbar_params_from_config(self.config, 'sine'),
             'runDPV': self._quickbar_params_from_config(self.config, 'dpv'),
+            'runSWV': self._quickbar_params_from_config(self.config, 'swv'),
         }
 
     def refresh_quickbar(self) -> None:
@@ -1013,9 +1104,21 @@ class GamryDriver(Driver):
                 'sample_period': float(self.config['dpv_sample_period'] if overrides.get('dpv_sample_period') is None else overrides['dpv_sample_period']),
                 'pulse_time': float(self.config['dpv_pulse_time'] if overrides.get('dpv_pulse_time') is None else overrides['dpv_pulse_time']),
                 'noise_rejection': bool(self.config['dpv_noise_rejection'] if overrides.get('dpv_noise_rejection') is None else overrides['dpv_noise_rejection']),
+                'drop_knock_enabled': bool(self.config['dpv_drop_knock_enabled'] if overrides.get('dpv_drop_knock_enabled') is None else overrides['dpv_drop_knock_enabled']),
+                'drop_knock_duration': float(self.config['dpv_drop_knock_duration'] if overrides.get('dpv_drop_knock_duration') is None else overrides['dpv_drop_knock_duration']),
+                'drop_knock_polarity': bool(self.config['dpv_drop_knock_polarity'] if overrides.get('dpv_drop_knock_polarity') is None else overrides['dpv_drop_knock_polarity']),
                 'irange_mode': irange_mode,
                 'max_current': float(self.config['dpv_max_current'] if overrides.get('dpv_max_current') is None else overrides['dpv_max_current']),
                 'current_range_mode': str(self.config['current_range_mode'] if overrides.get('current_range_mode') is None else overrides['current_range_mode']),
+            }
+        if mode == 'swv':
+            return {
+                'initial_voltage': float(self.config['swv_initial_voltage'] if overrides.get('swv_initial_voltage') is None else overrides['swv_initial_voltage']),
+                'final_voltage': float(self.config['swv_final_voltage'] if overrides.get('swv_final_voltage') is None else overrides['swv_final_voltage']),
+                'step_size': float(self.config['swv_step_size'] if overrides.get('swv_step_size') is None else overrides['swv_step_size']),
+                'frequency': float(self.config['swv_frequency'] if overrides.get('swv_frequency') is None else overrides['swv_frequency']),
+                'pulse_size': float(self.config['swv_pulse_size'] if overrides.get('swv_pulse_size') is None else overrides['swv_pulse_size']),
+                'extended_data': str(self.config['extended_data'] if overrides.get('extended_data') is None else overrides['extended_data']).strip().lower() in {'true', '1', 'yes', 'on'},
             }
         raise ValueError(f'Unsupported measurement mode: {mode}')
 
@@ -1128,8 +1231,17 @@ class GamryDriver(Driver):
             'dpv_sample_period': float(self.config['dpv_sample_period']),
             'dpv_pulse_time': float(self.config['dpv_pulse_time']),
             'dpv_noise_rejection': bool(self.config['dpv_noise_rejection']),
+            'dpv_drop_knock_enabled': bool(self.config['dpv_drop_knock_enabled']),
+            'dpv_drop_knock_duration': float(self.config['dpv_drop_knock_duration']),
+            'dpv_drop_knock_polarity': bool(self.config['dpv_drop_knock_polarity']),
             'dpv_irange_mode': self.config['dpv_irange_mode'],
             'dpv_max_current': float(self.config['dpv_max_current']),
+            'swv_initial_voltage': float(self.config['swv_initial_voltage']),
+            'swv_final_voltage': float(self.config['swv_final_voltage']),
+            'swv_step_size': float(self.config['swv_step_size']),
+            'swv_frequency': float(self.config['swv_frequency']),
+            'swv_pulse_size': float(self.config['swv_pulse_size']),
+            'extended_data': bool(self.config['extended_data']),
         }
 
     def _serialize_dataset(self, dataset: Optional[xr.Dataset]) -> Optional[Dict[str, Any]]:
@@ -1167,14 +1279,14 @@ class GamryDriver(Driver):
         if 'potential' in data:
             plot_data['voltage_v'] = data['potential']
         if 'current' in data:
-            if measurement_type == 'differential_pulse_voltammetry':
+            if measurement_type in {'differential_pulse_voltammetry', 'square_wave_voltammetry'}:
                 plot_data['diff_current_a'] = data['current']
             else:
                 plot_data['current_a'] = data['current']
 
         attrs['plot_source'] = 'dataset'
-        if measurement_type == 'differential_pulse_voltammetry':
-            attrs['plot_variant'] = 'dpv_differential'
+        if measurement_type in {'differential_pulse_voltammetry', 'square_wave_voltammetry'}:
+            attrs['plot_variant'] = 'swv_differential' if measurement_type == 'square_wave_voltammetry' else 'dpv_differential'
 
         return {
             'attrs': attrs,

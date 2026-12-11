@@ -37,7 +37,7 @@ class RGBCamera(Driver):
         },
     }
 
-    def __init__(self, overrides=None, sample_cell=None):
+    def __init__(self, overrides=None, name="RGBCamera", sample_cell=None):
         """
         Initialize RGBCamera driver.
 
@@ -45,6 +45,8 @@ class RGBCamera(Driver):
         ----------
         overrides : dict, optional
             Configuration overrides for PersistentConfig.
+        name : str, optional
+            Driver name used for configuration and named-camera dispatch.
         sample_cell : SampleCell, optional
             Geometry and image-processing strategy. Defaults to a neutron
             sample cell configured for the legacy RGB-camera crop.
@@ -65,7 +67,7 @@ class RGBCamera(Driver):
         self._background_meta = {}
         Driver.__init__(
             self,
-            name="RGBCamera",
+            name=name,
             defaults=self.gather_defaults(),
             overrides=overrides,
         )
