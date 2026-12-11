@@ -67,6 +67,13 @@ class USBWebcam(ImageProcessing, Driver):
         self._streaming = False
         self._actual = None
         self._server_threads = None
+        self._container_device_name = None
+
+    def _route_path(self, route, **query):
+        """Build a standalone or container-aware driver route."""
+        if self._container_device_name is not None:
+            query["device"] = self._container_device_name
+        return route if not query else route + "?" + urlencode(query)
 
     def _cv(self):
         if self._opencv is None:
@@ -241,7 +248,11 @@ class USBWebcam(ImageProcessing, Driver):
         self.open()
         with self._condition:
             self._streaming = True
-        return {"streaming": True, "viewer_url": "/camera_view", "feed_url": "/camera_feed"}
+        return {
+            "streaming": True,
+            "viewer_url": self._route_path("/camera_view"),
+            "feed_url": self._route_path("/camera_feed"),
+        }
 
     @Driver.queued()
     def stop_streaming(self):
@@ -283,7 +294,7 @@ class USBWebcam(ImageProcessing, Driver):
         with self._condition:
             self._record_stop.clear()
             self._recording = {"recording": True, "filename": path.name, "path": str(path),
-                               "download_url": "/download_recording?" + urlencode({"filename": path.name}),
+                               "download_url": self._route_path("/download_recording", filename=path.name),
                                "frame_count": 0, "duration": 0.0, "completed": False, "error": None}
             self._last_recording = None
             self._record_thread = threading.Thread(
@@ -405,7 +416,10 @@ class USBWebcam(ImageProcessing, Driver):
     @Driver.unqueued(render_hint="response")
     def camera_view(self, **kwargs):
         """A read-only browser viewer; start streaming through the normal client first."""
-        feed = url_for("camera_feed")
+        route_kwargs = {}
+        if self._container_device_name is not None:
+            route_kwargs["device"] = self._container_device_name
+        feed = url_for("camera_feed", **route_kwargs)
         return Response(f'<!doctype html><html><head><title>USBWebcam</title></head>'
                         f'<body><h1>USBWebcam</h1><img src="{feed}" alt="Live webcam feed" '
                         'style="max-width:100%;height:auto"><p>Start streaming with your AFL client '

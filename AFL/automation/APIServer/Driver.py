@@ -311,16 +311,24 @@ class Driver(DriverWebAppsMixin):
         if 'device' in kwargs:
             device_name = kwargs['device']
             del kwargs['device']
-            try:
-                device_obj = getattr(self,device_name)
-            except AttributeError:
-                raise ValueError(f'Device \'{device_name}\' not found in protocol \'{self.name}\'')
+            device_obj = self.resolve_device(device_name)
 
             self.app.logger.info(f'Sending task \'{task_name}\' to device \'{device_name}\'!')
             return_val = getattr(device_obj,task_name)(**kwargs)
         else:
             return_val = getattr(self,task_name)(**kwargs)
         return return_val
+
+    def resolve_device(self, device=None):
+        """Resolve a named child device used by queued and unqueued dispatch."""
+        if device is None or device == '':
+            return self
+        try:
+            return getattr(self, device)
+        except AttributeError as exc:
+            raise ValueError(
+                f"Device '{device}' not found in protocol '{self.name}'"
+            ) from exc
     
     def set_object(self,serialized=True,**kw):
         for name,value in kw.items():

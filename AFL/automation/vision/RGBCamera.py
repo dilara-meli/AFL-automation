@@ -33,7 +33,7 @@ class RGBCamera(NeutronSampleCell, Driver):
         "camera_warmup_delay": 0.2,
     }
 
-    def __init__(self, overrides=None):
+    def __init__(self, overrides=None, name="RGBCamera"):
         """
         Initialize RGBCamera driver.
 
@@ -48,7 +48,7 @@ class RGBCamera(NeutronSampleCell, Driver):
         self._background_meta = {}
         Driver.__init__(
             self,
-            name="RGBCamera",
+            name=name,
             defaults=self.gather_defaults(),
             overrides=overrides,
         )
