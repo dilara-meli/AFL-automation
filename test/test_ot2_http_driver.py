@@ -147,20 +147,13 @@ def _configured_driver():
 
 
 def test_mix_uses_native_in_place_commands_with_valid_payloads_and_one_tip():
-    from opentrons.protocol_engine.commands.aspirate import AspirateParams
-    from opentrons.protocol_engine.commands.aspirate_in_place import AspirateInPlaceParams
-    from opentrons.protocol_engine.commands.dispense_in_place import DispenseInPlaceParams
-
     driver = _configured_driver()
     result = driver.mix(300, "3A1", repetitions=3, drop_tip=True, z_offset=1.5)
     commands = driver.executed_commands
     fluid = [(command, params) for command, params in commands
              if command in {"aspirate", "aspirateInPlace", "dispenseInPlace"}]
     assert [command for command, _ in fluid] == ["aspirate", "dispenseInPlace"] + ["aspirateInPlace", "dispenseInPlace"] * 2
-    models = {"aspirate": AspirateParams, "aspirateInPlace": AspirateInPlaceParams,
-              "dispenseInPlace": DispenseInPlaceParams}
     for command, params in fluid:
-        models[command].model_validate(params)
         assert params["volume"] == 300
         assert params["flowRate"] == (150 if command.startswith("aspirate") else 300)
         if command == "dispenseInPlace":
@@ -176,6 +169,23 @@ def test_mix_uses_native_in_place_commands_with_valid_payloads_and_one_tip():
     assert result["success"] is True and result["completed_cycles"] == 3
     assert result["tip_dropped"] is True and driver.has_tip is False
     assert driver.config["available_tips"]["left"] == [("tiprack-left", "A2")]
+
+
+def test_mix_payloads_validate_against_optional_opentrons_models():
+    pytest.importorskip("opentrons", reason="Requires the AFL-automation[opentrons] extra")
+    from opentrons.protocol_engine.commands.aspirate import AspirateParams
+    from opentrons.protocol_engine.commands.aspirate_in_place import AspirateInPlaceParams
+    from opentrons.protocol_engine.commands.dispense_in_place import DispenseInPlaceParams
+
+    driver = _configured_driver()
+    driver.mix(300, "3A1", repetitions=3, drop_tip=True, z_offset=1.5)
+    models = {"aspirate": AspirateParams, "aspirateInPlace": AspirateInPlaceParams,
+              "dispenseInPlace": DispenseInPlaceParams}
+    fluid = [(command, params) for command, params in driver.executed_commands
+             if command in models]
+    assert {command for command, _ in fluid} == set(models)
+    for command, params in fluid:
+        models[command].model_validate(params)
 
 
 def test_mix_overrides_rates_without_changing_defaults_and_reuses_same_mount_tip():
