@@ -11,9 +11,10 @@ import xarray as xr
 
 from AFL.automation.APIServer.Driver import Driver
 from AFL.automation.shared.samplecells import NeutronSampleCell, SampleCell
+from AFL.automation.vision.ImageProcessing import ImageProcessing
 
 
-class RGBCamera(Driver):
+class RGBCamera(ImageProcessing, Driver):
     """
     Driver for capturing RGB images and computing average RGB values.
     

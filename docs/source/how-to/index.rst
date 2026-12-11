@@ -13,6 +13,8 @@ How-to guides are problem-oriented instructions that help users accomplish speci
    static-directories
    run-tests
    amcrest-camera
+   usb-webcam
+   multiple-cameras
    xarm-gripper
    xarm-ot2-clearance
    

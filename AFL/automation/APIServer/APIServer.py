@@ -305,10 +305,14 @@ class APIServer:
         return "OK", 200
 
     def get_unqueued_commands(self):
-        return jsonify(self.driver.unqueued.function_info),200
+        return jsonify(self._command_target().unqueued.function_info),200
 
     def get_queued_commands(self):
-        return jsonify(self.driver.queued.function_info),200
+        return jsonify(self._command_target().queued.function_info),200
+
+    def _command_target(self):
+        device = request.args.get('device')
+        return self.driver if device is None else self.driver.resolve_device(device)
 
     def _add_driver_static_routes(self):
         '''Serve any extra static directories defined by the driver.
@@ -360,6 +364,8 @@ class APIServer:
             target = self.driver.resolve_device(None)
         try:
             function = getattr(target, fn_name)
+            if fn_name not in target.unqueued.functions:
+                raise AttributeError(fn_name)
         except AttributeError as exc:
             raise ValueError(
                 f"No unqueued operation {fn_name!r} on device {getattr(target, 'name', device)!r}"
@@ -371,7 +377,7 @@ class APIServer:
         function, call_kwargs = self._resolve_unqueued_target(fn_name, task)
         return self.render_unqueued(
             function,
-            decorator_kwargs,
+            getattr(function, '_afl_decorators', {}).get('unqueued', decorator_kwargs),
             request_kwargs=call_kwargs,
         )
 
@@ -549,7 +555,7 @@ class APIServer:
         # if request.json:
         #     kwargs.update(request.json)
         kwargs.update(request.args if request_kwargs is None else request_kwargs)
-        render_hint = kwargs['render_hint'] if 'render_hint' in kwargs else None
+        render_hint = kwargs.pop('render_hint', None)
         result = func(**kwargs)
         ##result = lambda: func(**kwargs)
 

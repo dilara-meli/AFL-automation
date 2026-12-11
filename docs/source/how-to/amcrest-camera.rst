@@ -122,3 +122,15 @@ whether the cap was reached, and any stream error. A disconnected camera can
 still produce a saved partial clip. If saving fails, the previous destination
 is preserved and the stopped session remains available to retry ``end`` with
 another filename.
+
+Named cameras and status
+------------------------
+
+Set the constructor's ``name`` when hosting multiple cameras in ``CameraHub``.
+The default latest filename is ``<name>_latest.mp4``; the standalone default
+remains ``AmcrestNetworkCamera_latest.mp4``. USBWebcam uses the same ``start`` /
+``end`` commands and MP4 format. See :doc:`multiple-cameras` for a mixed setup.
+
+``get_camera_status()`` reports cached connection, recording, pending-finalization,
+and last-recording state without connecting to hardware.
+``get_camera_capabilities()`` identifies MP4 recording and motion-tracking support.

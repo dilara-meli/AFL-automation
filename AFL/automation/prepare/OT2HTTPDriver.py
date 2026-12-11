@@ -17,7 +17,7 @@ from itertools import combinations_with_replacement
 import numpy as np
 import lazy_loader as lazy
 
-from math import ceil, floor
+from math import ceil, floor, isfinite
 from AFL.automation.APIServer.Driver import Driver
 from AFL.automation.prepare.OT2DeckWebAppMixin import OT2DeckWebAppMixin
 from AFL.automation.shared.utilities import listify
@@ -76,6 +76,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
     defaults = {}
     defaults["robot_ip"] = "127.0.0.1"  # Default to localhost, should be overridden
     defaults["robot_port"] = "31950"  # Default Opentrons HTTP API port
+    defaults["transfer_plan"] = {"mode": "accuracy"}
     defaults["loaded_labware"] = {}  # Persistent storage for loaded labware
     defaults["loaded_instruments"] = {}  # Persistent storage for loaded instruments
     defaults["gripper_attachment_profiles"] = {
@@ -86,6 +87,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
   }}
     defaults["loaded_gripper_attachments"] = {}
     defaults["loaded_modules"] = {}  # Persistent storage for loaded modules
+    defaults["module_serials"] = {}  # Physical serial numbers pinned by deck slot.
     defaults["available_tips"] = {}  # Persistent storage for available tips, Format: {mount: [(tiprack_id, well_name), ...]}
     defaults["stock_tip_locations"] = {}  # Configured stock tip candidates, Format: {stock_name: ["6A4", "9A4"]}
     defaults["stock_tip_reservations"] = {}  # Activated stock tip reservations, Format: {stock_name: ["6A4"]}
@@ -605,6 +607,8 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 except KeyError:
                     pipette_id = None
 
+                aspirate_rate = pipette.get("data", {}).get("aspirateFlowRate", {}).get("value", 150)
+                dispense_rate = pipette.get("data", {}).get("dispenseFlowRate", {}).get("value", 150)
                 # Store basic pipette info
                 self.pipette_info[mount] = {
                     "id": pipette_id,
@@ -614,12 +618,11 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                     "mount": mount,
                     "min_volume": pipette.get("data",{}).get("min_volume", None),
                     "max_volume": pipette.get("data",{}).get("max_volume", None),
-                    "aspirate_flow_rate": pipette.get("data",{}).get(
-                        "aspirateFlowRate", {}
-                    ).get("value",150),
-                    "dispense_flow_rate": pipette.get("data",{}).get(
-                        "dispenseFlowRate", {}
-                    ).get("value",150),
+                    "aspirate_flow_rate": aspirate_rate,
+                    "dispense_flow_rate": dispense_rate,
+                    # Keep device defaults independent of mutable transfer rates.
+                    "default_aspirate_flow_rate": aspirate_rate,
+                    "default_dispense_flow_rate": dispense_rate,
                     "channels": pipette.get("data",{}).get("channels", 1),
                         }
             if self.app is not None:
@@ -1642,7 +1645,62 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             self.log_error(f"Error loading labware: {str(e)}")
             raise RuntimeError(f"Error loading labware: {str(e)}")
             
-    def load_module(self, name, slot, check_run_status=True, **kwargs):
+    def _connected_modules(self):
+        """Read electrically connected modules without changing deck state."""
+        response = requests.get(url=f"{self.base_url}/modules", headers=self.headers, timeout=30)
+        response.raise_for_status()
+        return response.json().get("modules", [])
+
+    def _run_modules(self):
+        """Read the current run's module UUIDs, slots and physical serials."""
+        run_id = getattr(self, "run_id", None)
+        if not run_id:
+            raise ValueError("No active OT-2 run is available to resolve module serials")
+        response = requests.get(url=f"{self.base_url}/runs/{run_id}", headers=self.headers, timeout=30)
+        response.raise_for_status()
+        return response.json().get("data", {}).get("modules", [])
+
+    @staticmethod
+    def _module_matches_model(module, name):
+        model = module.get("moduleModel") or module.get("model")
+        compatible = {"temperatureModuleV1": "temperatureModuleV2", "magneticModuleV1": "magneticModuleV2"}
+        return model == name or (name in compatible and model == compatible[name])
+
+    def load_modules(self, modules, check_run_status=True):
+        """Load pinned modules in discovery order and verify their identities.
+
+        The OT-2 HTTP loadModule command selects the first available compatible
+        device; it does not accept a serial selector. Loading in discovery order
+        assigns each device to its configured physical slot.
+        """
+        specs = [dict(module, slot=str(module["slot"])) for module in modules]
+        if len({spec["slot"] for spec in specs}) != len(specs):
+            raise ValueError("Module deck slots must be unique")
+        pins = self.config.get("module_serials", {})
+        for spec in specs:
+            if spec.get("serial_number") is None:
+                spec["serial_number"] = pins.get(spec["slot"])
+        serials = [spec["serial_number"] for spec in specs if spec["serial_number"] is not None]
+        if any(not isinstance(serial, str) or not serial.strip() for serial in serials):
+            raise ValueError("Module serial numbers must be nonempty strings")
+        if len(set(serials)) != len(serials):
+            raise ValueError("Each physical module serial must be assigned to only one slot")
+        if serials:
+            self._ensure_run_exists(check_run_status=check_run_status)
+            connected = self._connected_modules()
+            order = {}
+            for serial in serials:
+                matches = [index for index, module in enumerate(connected)
+                           if (module.get("serial") or module.get("serialNumber")) == serial]
+                if len(matches) != 1:
+                    raise ValueError(f"Module serial {serial} was not found uniquely among connected modules")
+                order[serial] = matches[0]
+            specs.sort(key=lambda spec: order.get(spec["serial_number"], len(connected)))
+        return {spec["slot"]: self.load_module(
+            spec["name"], spec["slot"], serial_number=spec["serial_number"],
+            check_run_status=check_run_status) for spec in specs}
+
+    def load_module(self, name, slot, check_run_status=True, serial_number=None, **kwargs):
         """Load a module into a deck slot.
 
         Parameters
@@ -1653,6 +1711,9 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             Deck slot identifier.
         check_run_status : bool, default=True
             If ``False``, skip the run-status GET check when ensuring a run.
+        serial_number : str, optional
+            Required physical identity. Defaults to module_serials[slot].
+            Use load_modules for multiple devices of the same model.
 
         Returns
         -------
@@ -1660,6 +1721,15 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             Loaded module identifier returned by the robot.
         """
         slot = str(slot)
+        if serial_number is None:
+            serial_number = self.config.get("module_serials", {}).get(slot)
+        if serial_number is not None:
+            if not isinstance(serial_number, str) or not serial_number.strip():
+                raise ValueError("Module serial numbers must be nonempty strings")
+            if any(str(other_slot) != slot and serial == serial_number
+                   for other_slot, serial in self.config.get("module_serials", {}).items()):
+                raise ValueError(f"Module serial {serial_number} is already pinned to another slot")
+            self._ensure_run_exists(check_run_status=check_run_status)
         self.log_debug(f"Loading module '{name}' into slot '{slot}'")
 
         existing_module = self.config["loaded_modules"].get(slot)
@@ -1672,6 +1742,13 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                     f"module record is invalid: {existing_module!r}"
                 ) from exc
             if existing_name == name:
+                if serial_number is not None:
+                    matches = [module for module in self._run_modules() if module.get("id") == existing_module_id]
+                    if len(matches) != 1 or matches[0].get("serialNumber") != serial_number:
+                        raise RuntimeError(
+                            f"Module in slot {slot} does not match pinned serial {serial_number}; "
+                            "start with a fresh deck registration")
+                    self.config.setdefault("module_serials", {})[slot] = serial_number
                 self.log_info(
                     f"Module {name!r} is already loaded in deck slot {slot!r} "
                     f"with ID {existing_module_id!r}; reusing it."
@@ -1685,6 +1762,17 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
 
         # Ensure we have a valid run
         run_id = self._ensure_run_exists(check_run_status=check_run_status)
+        if serial_number is not None:
+            used_serials = {module.get("serialNumber") for module in self._run_modules()}
+            available = [module for module in self._connected_modules()
+                         if self._module_matches_model(module, name)
+                         and (module.get("serial") or module.get("serialNumber")) not in used_serials]
+            next_serial = ((available[0].get("serial") or available[0].get("serialNumber"))
+                           if available else None)
+            if next_serial != serial_number:
+                raise RuntimeError(
+                    f"Cannot load serial {serial_number} in slot {slot}: the OT-2 would select "
+                    f"{next_serial!r} first. Use load_modules to load pinned devices in discovery order")
 
         try:
             # Prepare the loadLabware command
@@ -1746,6 +1834,13 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
 
             # Store the module information directly in config
             self.config["loaded_modules"][slot] = (module_id, name)
+            if serial_number is not None:
+                actual_serial = response_data.get("data", {}).get("result", {}).get("serialNumber")
+                if actual_serial != serial_number:
+                    raise RuntimeError(
+                        f"Module identity mismatch in slot {slot}: expected {serial_number}, "
+                        f"received {actual_serial!r}. Start with a fresh deck registration")
+                self.config.setdefault("module_serials", {})[slot] = serial_number
 
             self.log_info(
                 f"Successfully loaded module '{name}' in slot {slot} with ID {module_id}"
@@ -2076,6 +2171,66 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                             f"Setting max_smallest_pipette to {self.max_smallest_pipette}"
                         )
 
+    def _discard_tips_after_use(self):
+        """Return the global disposal policy, rejecting non-boolean settings."""
+        discard = self.config.get("discard_tips", False)
+        if not isinstance(discard, bool):
+            raise ValueError("discard_tips must be a boolean")
+        return discard
+
+    def _tip_prewet_parameters(self, mount):
+        """Validate pre-wetting and use device defaults before consuming a tip."""
+        settings = self.config.get("tip_prewet")
+        if settings is None:
+            return None
+        if not isinstance(settings, dict):
+            raise ValueError("tip_prewet must be a dictionary or None")
+        location = settings.get("location")
+        if not isinstance(location, str) or not location.strip():
+            raise ValueError("tip_prewet requires a water-stock location")
+        repetitions = settings.get("repetitions", 5)
+        if not isinstance(repetitions, int) or isinstance(repetitions, bool) or repetitions < 1:
+            raise ValueError("tip_prewet repetitions must be a positive integer")
+        info = self._get_active_pipette_info(mount)
+        volume = settings.get("volume_ul", info["max_volume"])
+        if isinstance(volume, dict):
+            volume = volume.get(mount)
+        if isinstance(volume, bool):
+            raise ValueError("tip_prewet volume_ul must fit the selected pipette")
+        try:
+            volume = float(volume)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("tip_prewet volume_ul must fit the selected pipette") from exc
+        if not isfinite(volume) or not float(info["min_volume"]) <= volume <= float(info["max_volume"]):
+            raise ValueError("tip_prewet volume_ul must fit the selected pipette")
+        wells = self.get_wells(location)
+        if len(wells) != 1:
+            raise ValueError("tip_prewet location must resolve to exactly one well")
+        return {"location": location, "repetitions": repetitions, "volume_ul": volume,
+                "pipette_mount": mount, "well": wells[0],
+                "aspirate_rate": info.get("default_aspirate_flow_rate", 150),
+                "dispense_rate": info.get("default_dispense_flow_rate", 300)}
+
+    def _prewet_tip(self, pipette_id, parameters):
+        """Wet a fresh attached tip with in-place water cycles, leaving it empty."""
+        well = parameters["well"]
+        self.log_info(
+            f"Pre-wetting {parameters['pipette_mount']} tip at {parameters['location']}: "
+            f"{parameters['repetitions']} x {parameters['volume_ul']:g}uL")
+        for cycle in range(parameters["repetitions"]):
+            command = "aspirateInPlace"
+            params = {"pipetteId": pipette_id, "volume": parameters["volume_ul"],
+                      "flowRate": parameters["aspirate_rate"]}
+            if cycle == 0:
+                command = "aspirate"
+                params.update(labwareId=well["labwareId"], wellName=well["wellName"],
+                              wellLocation={"origin": "bottom", "offset": {"x": 0, "y": 0, "z": 0}})
+            self._execute_atomic_command(command, params, check_run_status=False)
+            self._execute_atomic_command(
+                "dispenseInPlace", {"pipetteId": pipette_id, "volume": parameters["volume_ul"],
+                                    "flowRate": parameters["dispense_rate"], "pushOut": 0},
+                check_run_status=False)
+
     @Driver.queued()
     def mix(self, volume, location, repetitions=1, *, aspirate_rate=None,
             dispense_rate=None, drop_tip=False, tip_rack_offset=None, z_offset=0.0):
@@ -2086,6 +2241,8 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
         remains ready for the next aspiration. Rates are in uL/s and z_offset
         is the height in millimetres above the well bottom. Keep the tip by
         default; set drop_tip=True to discard it after all cycles succeed.
+        With discard_tips configured, every mix uses a fresh tip and discards
+        it. tip_prewet adds water cycles before the tip enters the mixing well.
         """
         def positive_number(value, name):
             try:
@@ -2101,6 +2258,8 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             raise ValueError("Mix repetitions must be a positive integer")
         if not isinstance(drop_tip, bool):
             raise ValueError("drop_tip must be a boolean")
+        discard_tips = self._discard_tips_after_use()
+        drop_tip = drop_tip or discard_tips
         if isinstance(z_offset, bool):
             raise ValueError("Mix z_offset must be finite and nonnegative")
         try:
@@ -2129,10 +2288,14 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             raise ValueError("Mix location must resolve to exactly one well")
         well = wells[0]
         offset = self._resolve_tip_rack_offset(tip_rack_offset, mount=mount)
+        prewet = self._tip_prewet_parameters(mount)
         if self.has_tip:
             if self.last_pipette is None:
                 raise RuntimeError("Cannot mix because the attached tip's pipette mount is unknown")
-            if self._current_tip_is_reserved_stock_tip():
+            if discard_tips or prewet is not None:
+                previous = self._get_active_pipette_info(self.last_pipette)
+                self._drop_tip_to_trash(previous["id"], require_trash_move=True)
+            elif self._current_tip_is_reserved_stock_tip():
                 self.return_tip()
             elif self.last_pipette != mount:
                 previous = self._get_active_pipette_info(self.last_pipette)
@@ -2143,6 +2306,8 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                               "tipRackOffset": offset}, check_run_status=False)
             self.has_tip = True
             self.last_pipette = mount
+        if prewet is not None:
+            self._prewet_tip(pipette_id, prewet)
 
         result = {
             "success": False, "status": "mixing", "location": location,
@@ -2151,6 +2316,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             "well": {"labware_id": well["labwareId"], "well_name": well["wellName"]},
             "z_offset": z_offset, "aspirate_rate": rates["aspirate"],
             "dispense_rate": rates["dispense"], "tip_dropped": False,
+            "tip_prewet": prewet,
         }
         self.log_info(f"Mixing {volume}uL {repetitions} times in place at {location}")
         if self.data is not None:
@@ -2252,6 +2418,10 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             Delay in seconds after dispensing.
         drop_tip : bool, default=True
             If ``True``, discard the tip after the transfer.
+            The discard_tips configuration forces disposal and a fresh tip
+            at the start of each plan. Consecutive aliquots on the same mount
+            reuse that tip until a mount switch or the end of the plan.
+            This overrides return_tip, force_new_tip and stock tip locations.
         return_tip : bool, default=False
             If ``True``, return the tip to its origin instead of discarding it.
         force_new_tip : bool, default=False
@@ -2309,6 +2479,15 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
         ...     tip_rack_offset={"x": 0, "y": 0, "z": -1},
         ... )
         """
+        discard_tips = self._discard_tips_after_use()
+        fresh_tip_at_start = discard_tips or self.config.get("tip_prewet") is not None
+        if discard_tips:
+            drop_tip, return_tip, force_new_tip = True, False, False
+            tip_location, tip_locations = None, None
+        if self.config.get("tip_prewet") is not None:
+            # Never bring an attached, potentially used tip back to the water stock.
+            if return_tip or tip_location is not None or tip_locations is not None:
+                raise ValueError("tip_prewet requires fresh tips without stock-tip reuse")
         if drop_tip and return_tip:
             raise ValueError("Only one of drop_tip and return_tip can be True")
 
@@ -2357,6 +2536,10 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             self.set_dispense_rate(dispense_rate)
 
         transfer_plan = self._plan_transfer(volume_ul)
+        prewet_by_mount = {
+            step["pipette"]["mount"]: self._tip_prewet_parameters(step["pipette"]["mount"])
+            for step in transfer_plan
+        }
         pipette = transfer_plan[0]["pipette"]
         pipette_mount = pipette["mount"]
         resolve_tip_rack_offset = getattr(self, "_resolve_tip_rack_offset", None)
@@ -2523,6 +2706,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 "drop_tip": drop_tip,
                 "return_tip": return_tip,
                 "force_new_tip": force_new_tip,
+                "tip_prewet": prewet_by_mount,
                 "to_top": to_top,
                 "to_center": to_center,
                 "to_top_z_offset": to_top_z_offset,
@@ -2575,7 +2759,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
 
             # Keep tip handling consistent with the non-HTTP driver:
             # reuse the current tip across split transfers unless force_new_tip is set.
-            if force_new_tip and self.has_tip:
+            if self.has_tip and (force_new_tip or (fresh_tip_at_start and i == 0)):
                 tip_mount = self.last_pipette if self.last_pipette is not None else pipette_mount
                 tip_pipette_id = self.pipette_info.get(tip_mount, {}).get("id", pipette_id)
                 if return_tip:
@@ -2586,7 +2770,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                         return_tip_z_offset=return_tip_z_offset,
                     )
                 else:
-                    self._drop_tip_to_trash(tip_pipette_id)
+                    self._drop_tip_to_trash(tip_pipette_id, require_trash_move=discard_tips)
 
             # If a tip is on a different mount, drop it before switching mounts.
             if self.has_tip and self.last_pipette not in (None, pipette_mount):
@@ -2599,7 +2783,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                         return_tip_z_offset=return_tip_z_offset,
                     )
                 else:
-                    self._drop_tip_to_trash(tip_pipette_id)
+                    self._drop_tip_to_trash(tip_pipette_id, require_trash_move=discard_tips)
 
             if (
                 requested_tip is None
@@ -2615,7 +2799,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                         return_tip_z_offset=return_tip_z_offset,
                     )
                 else:
-                    self._drop_tip_to_trash(pipette_id)
+                    self._drop_tip_to_trash(pipette_id, require_trash_move=discard_tips)
 
             needs_requested_tip = (
                 requested_tip is not None
@@ -2636,7 +2820,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                         return_tip_z_offset=return_tip_z_offset,
                     )
                 else:
-                    self._drop_tip_to_trash(pipette_id)
+                    self._drop_tip_to_trash(pipette_id, require_trash_move=discard_tips)
 
             if not self.has_tip:
                 if requested_tip is not None:
@@ -2659,6 +2843,9 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                     )
                     self.has_tip = True
                     self.last_pipette = pipette_mount
+                prewet = prewet_by_mount[pipette_mount]
+                if prewet is not None:
+                    self._prewet_tip(pipette_id, prewet)
             
             # 1a. If destination is on a heater-shaker, stop the shaking and latch the latch pre-flight
             was_shaking = False
@@ -2824,7 +3011,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 # self._execute_atomic_command("delay", {"seconds": post_dispense_delay})
 
             # 9. Mix after if specified
-            if mix_after is not None:
+            if mix_after is not None and is_last_subtransfer:
                 n_mixes, mix_volume = mix_after
 
                 # Set mix aspirate rate if specified
@@ -2905,7 +3092,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 
             # 11. Drop tip if specified
             if effective_drop_tip:
-                self._drop_tip_to_trash(pipette_id)
+                self._drop_tip_to_trash(pipette_id, require_trash_move=discard_tips)
             elif effective_return_tip:
                 self._return_tip_to_origin(
                     pipette_id,
@@ -2995,6 +3182,31 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
         pipettes = self._available_pipette_options()
         if not pipettes:
             raise ValueError("No suitable loaded pipettes found!")
+
+        policy = self.config.get("transfer_plan", {"mode": "accuracy"})
+        mode = policy.get("mode", "accuracy")
+        if mode == "volume_threshold":
+            small_max = float(policy["small_max_ul"])
+            large_max = float(policy["large_max_ul"])
+            headroom = float(policy.get("headroom_ul", 0))
+            if (not all(isfinite(x) for x in (small_max, large_max, headroom))
+                    or not 0 < small_max < large_max or not 0 <= headroom < large_max):
+                raise ValueError("Invalid volume-threshold transfer policy")
+            size = small_max if volume_ul <= small_max else large_max
+            matching = [p for p in pipettes if abs(p["max_volume"] - size) < 1e-6]
+            if not matching:
+                raise ValueError(f"Transfer policy requires a loaded {size:g} uL pipette")
+            pipette = matching[0]
+            if abs(volume_ul - round(volume_ul)) > 1e-6:
+                raise ValueError("Volume-threshold transfers require whole microlitres")
+            count = 1 if size == small_max else ceil(volume_ul / (large_max - headroom))
+            base, extra = divmod(int(round(volume_ul)), count)
+            aliquots = [base + 1] * extra + [base] * (count - extra)
+            if any(v < pipette["min_volume"] for v in aliquots):
+                raise ValueError("Transfer policy produces an aliquot below the pipette minimum")
+            return [{"pipette": pipette, "volume_ul": float(v)} for v in aliquots]
+        if mode != "accuracy":
+            raise ValueError(f"Unknown transfer-plan mode: {mode}")
 
         min_steps = max(1, ceil(volume_ul / max(p["max_volume"] for p in pipettes)))
         max_steps = ceil(volume_ul / min(p["min_volume"] for p in pipettes))
@@ -4077,63 +4289,108 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             self.log_error(f"Error getting RPM: {str(e)}")
             return f"Error: {str(e)}"
         
-    def set_tempmodule_temperature(
-        self,
-        temperature_c,
-        module_id = None,
-        hold_time = 0.0,
-        wait = True,
-        ):
-        """Set a temperature module target and optionally wait to stabilize.
+    def _temperature_module_id(self, module_id=None, serial_number=None, slot=None):
+        """Resolve stable physical identity to the current run's command UUID."""
+        if slot is not None:
+            if isinstance(slot, bool) or not isinstance(slot, (str, int)) or not str(slot).strip():
+                raise ValueError("Module deck slots must be nonempty strings or integers")
+            slot = str(slot).strip()
+            self._ensure_run_exists()
+            matches = [module for module in self._run_modules()
+                       if str(module.get("location", {}).get("slotName")) == slot]
+            if len(matches) != 1 or "temperatureModule" not in str(matches[0].get("model", "")):
+                raise ValueError(f"No unique loaded temperature module is in deck slot {slot}")
+            module = matches[0]
+            resolved_id = module.get("id")
+            if not resolved_id:
+                raise ValueError(f"Temperature module in deck slot {slot} has no command UUID")
+            configured_serial = self.config.get("module_serials", {}).get(slot)
+            for expected_serial in (configured_serial, serial_number):
+                if expected_serial is not None and module.get("serialNumber") != expected_serial:
+                    raise ValueError(f"Temperature module in deck slot {slot} does not match serial {expected_serial}")
+            if module_id is not None and module_id != resolved_id:
+                raise ValueError(f"Module UUID {module_id} does not match deck slot {slot}")
+            return resolved_id
+        if serial_number is not None:
+            if not isinstance(serial_number, str) or not serial_number.strip():
+                raise ValueError("Module serial numbers must be nonempty strings")
+            self._ensure_run_exists()
+            matches = [module for module in self._run_modules()
+                       if module.get("serialNumber") == serial_number]
+            if len(matches) != 1 or "temperatureModule" not in str(matches[0].get("model", "")):
+                raise ValueError(f"No unique loaded temperature module has serial {serial_number}")
+            resolved_id = matches[0]["id"]
+            if module_id is not None and module_id != resolved_id:
+                raise ValueError(f"Module UUID {module_id} does not match serial {serial_number}")
+            return resolved_id
+        if module_id is not None:
+            return module_id
+        matches = [module[0] for module in self.config.get("loaded_modules", {}).values()
+                   if "temperatureModule" in module[1] or "tempdeck" in module[1]]
+        if len(matches) != 1:
+            raise ValueError("Select module_id or serial_number when no unique temperature module is loaded")
+        return matches[0]
 
-        Returns
-        -------
-        tuple
-            Current and target temperatures after stabilization.
+    def set_tempmodule_temperature(
+        self, temperature_c, module_id=None, hold_time=0.0, wait=True,
+        timeout_s=1800.0, tolerance_c=1.0, serial_number=None, slot=None,
+    ):
+        """Set one temperature module and wait for its verified feedback.
+
+        Returns a status mapping with the module ID, current and target
+        temperatures. Missing feedback never counts as stabilization.
+        serial_number selects a physical device even when run UUIDs change.
+        slot selects the temperature module loaded in that deck slot in the
+        active run. String and integer slots are accepted. Existing module_id
+        and serial_number selectors remain supported; supplied selectors must
+        identify the same module.
         """
-        round_temperature_c = round(float(temperature_c))
-        self.log_info(f"Setting temperature module to {round_temperature_c}°C")
-        if module_id is None:
-            module_id = self._find_module_by_type("tempdeck")
+        temperature_c, hold_time, timeout_s, tolerance_c = map(
+            float, (temperature_c, hold_time, timeout_s, tolerance_c))
+        if (not all(isfinite(x) for x in (temperature_c, hold_time, timeout_s, tolerance_c))
+                or hold_time < 0 or timeout_s <= 0 or tolerance_c <= 0):
+            raise ValueError("Invalid temperature, dwell, timeout or tolerance")
+        temperature_c = round(temperature_c)
+        module_id = self._temperature_module_id(module_id, serial_number, slot)
+        self.log_info(
+            f"Setting temperature module {module_id}"
+            f"{f' in deck slot {slot}' if slot is not None else ''} to {temperature_c} C"
+            f" (wait={wait}, hold_time={hold_time} s)"
+        )
+        deadline = time.monotonic() + timeout_s
         self._execute_atomic_command(
             "temperatureModule/setTargetTemperature",
-            params={"moduleId": module_id, "celsius": round_temperature_c},
-            wait_until_complete=wait,
+            params={"moduleId": module_id, "celsius": temperature_c},
+            wait_until_complete=wait, timeout=timeout_s,
         )
-
-        # Some OT-2 API versions report no target temperature immediately
-        # after setting it.  
-        time.sleep(60) # wait for a minute before querying status
-        data = self.get_tempmodule_status(log=False)
-
-        current_temp = data.get("currentTemp")
-        target_temp = data.get("targetTemp")
-        if current_temp is None or target_temp is None:
-            self.log_debug(
-                "Temperature module did not report both currentTemp and targetTemp; "
-                "skipping driver-side stabilization wait."
-            )
-        else:
-            while abs(current_temp - target_temp) > 1.0:
-                time.sleep(30)
-                data = self.get_tempmodule_status(log=False)
-                current_temp = data.get("currentTemp")
-                target_temp = data.get("targetTemp")
-                if current_temp is None or target_temp is None:
-                    self.log_debug(
-                        "Temperature module stopped reporting currentTemp or targetTemp; "
-                        "skipping driver-side stabilization wait."
-                    )
-                    return current_temp, target_temp
-                self.log_debug(f"Waiting for temperature to stabilize... "
-                                f"(Current: {current_temp}°C, Target: {target_temp}°C)")
-        if hold_time > 0:
-            self.log_info(f"Holding the command exceution for {hold_time}")
+        while True:
+            status_args = {"module_id": module_id, "log": False}
+            if serial_number is not None:
+                status_args["serial_number"] = serial_number
+            data = self.get_tempmodule_status(**status_args)
+            current, target = data.get("currentTemp"), data.get("targetTemp")
+            if not wait:
+                return data
+            if (current is not None and target is not None
+                    and isfinite(float(current)) and isfinite(float(target))
+                    and abs(float(target) - temperature_c) <= 0.1
+                    and abs(float(current) - temperature_c) <= tolerance_c):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Temperature module {module_id} did not stabilize at {temperature_c} C: {data}")
+            time.sleep(min(5.0, remaining))
+        if hold_time:
             time.sleep(hold_time)
+            data = self.get_tempmodule_status(**status_args)
+            current, target = data.get("currentTemp"), data.get("targetTemp")
+            if (current is None or target is None or not isfinite(float(current))
+                    or not isfinite(float(target)) or abs(float(target) - temperature_c) > 0.1
+                    or abs(float(current) - temperature_c) > tolerance_c):
+                raise RuntimeError(f"Temperature module {module_id} left tolerance during dwell: {data}")
+        return data
 
-        return current_temp, target_temp
-
-    def deactivate_tempmodule(self, module_id=None, timeout_s=120, wait=True):
+    def deactivate_tempmodule(self, module_id=None, timeout_s=120, wait=True, serial_number=None):
         """Deactivate a temperature module.
 
         Returns
@@ -4141,8 +4398,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
         bool or str
             Result returned by :meth:`_execute_atomic_command`.
         """
-        if module_id is None:
-            module_id = self._find_module_by_type("tempdeck")
+        module_id = self._temperature_module_id(module_id, serial_number)
         return self._execute_atomic_command(
             "temperatureModule/deactivate",
             params={"moduleId": module_id},
@@ -4150,38 +4406,68 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             timeout=timeout_s,
         )
     
-    def get_tempmodule_status(self, log=True):
-        """Return raw tempdeck status data from the modules endpoint."""
-        response = requests.get(
-            url=f"{self.base_url}/modules",
-            headers=self.headers,
-            timeout=30,
-        )
-        response.raise_for_status()
+    def get_tempmodule_status(self, log=True, module_id=None, serial_number=None):
+        """Return temperature feedback for the selected physical module.
 
-        modules = response.json().get("modules", [])
-        for m in modules:
-            if m.get("name") == "tempdeck":
-                temp_module = m 
-                data = temp_module.get("data", {})
-                status = temp_module.get("status", "unknown")
-                current_temp = data.get("currentTemp")
-                target_temp = data.get("targetTemp")
-
-                current_temp_str = f"{current_temp:g}°C" if current_temp is not None else "None"
-                target_temp_str = f"{target_temp:g}°C" if target_temp is not None else "None"
-
-                if log:
-                    self.log_info(
-                            f"Current status: {status} "
-                            f"(Current temperature : {current_temp_str},"
-                            f" Target temperature: {target_temp_str})"
-                        )
-
-            else:
-                data = {}
-
-        return data 
+        With multiple temperature modules an explicit module ID is required.
+        Run module UUIDs are matched to hardware feedback by serial number
+        when the /modules response does not include those UUIDs.
+        serial_number selects physical feedback directly without creating a run.
+        """
+        modules = self._connected_modules()
+        if serial_number is not None:
+            if not isinstance(serial_number, str) or not serial_number.strip():
+                raise ValueError("Module serial numbers must be nonempty strings")
+            matches = [module for module in modules
+                       if (module.get("serial") or module.get("serialNumber")) == serial_number]
+            if len(matches) != 1:
+                raise ValueError(f"Temperature module serial {serial_number} was not found uniquely")
+            if module_id is not None:
+                run_matches = [module for module in self._run_modules() if module.get("id") == module_id]
+                if len(run_matches) != 1 or run_matches[0].get("serialNumber") != serial_number:
+                    raise ValueError(f"Module UUID {module_id} does not match serial {serial_number}")
+        elif module_id is None:
+            matches = [m for m in modules if m.get("name") == "tempdeck"
+                       or "temperatureModule" in str(m.get("moduleModel", ""))]
+            if len(matches) != 1:
+                raise ValueError("Select a module_id when no unique temperature module is connected")
+        else:
+            matches = [m for m in modules if m.get("id") == module_id]
+            if not matches:
+                run_id = getattr(self, "run_id", None)
+                if not run_id:
+                    raise ValueError(
+                        f"Temperature module {module_id} was not found; no active run is available "
+                        "to resolve its serial number")
+                run_response = requests.get(
+                    url=f"{self.base_url}/runs/{run_id}", headers=self.headers, timeout=30)
+                run_response.raise_for_status()
+                run_modules = run_response.json().get("data", {}).get("modules", [])
+                run_matches = [m for m in run_modules if m.get("id") == module_id]
+                if len(run_matches) != 1:
+                    raise ValueError(f"Temperature module {module_id} was not found uniquely in run {run_id}")
+                serial = run_matches[0].get("serialNumber")
+                if not serial:
+                    raise ValueError(f"Temperature module {module_id} has no serial number in run {run_id}")
+                matches = [m for m in modules
+                           if (m.get("serial") or m.get("serialNumber")) == serial]
+            if len(matches) != 1:
+                raise ValueError(f"Temperature module {module_id} was not found uniquely in hardware feedback")
+        module = matches[0]
+        if not (module.get("name") == "tempdeck"
+                or "temperatureModule" in str(module.get("moduleModel", ""))):
+            raise ValueError(f"Module {module_id or module.get('id')} is not a temperature module")
+        resolved_id = module_id or module.get("id") or module.get("serial") or module.get("serialNumber")
+        if not resolved_id:
+            raise ValueError("Temperature module feedback has no module identity")
+        data = {**module.get("data", {}), "module_id": resolved_id,
+                "status": module.get("status", "unknown")}
+        serial = module.get("serial") or module.get("serialNumber")
+        if serial:
+            data["serial"] = serial
+        if log:
+            self.log_info(f"Temperature module {resolved_id}: {data}")
+        return data
 
     def _create_run(self):
         """Create a new robot run and reload persisted deck state.
@@ -4445,14 +4731,9 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             # Step 1: Load modules first
             # We know the run exists because _create_run just created it, so skip status checks
             self.log_info("Reloading modules")
-            for slot, (_, module_name) in original_modules.items():
-                try:
-                    self.log_info(f"Reloading module {module_name} in slot {slot}")
-                    self.load_module(module_name, slot, check_run_status=False)
-                    # New module ID will be stored in config["loaded_modules"]
-                except Exception as e:
-                    self.log_error(f"Error reloading module {module_name} in slot {slot}: {str(e)}")
-                    raise
+            self.load_modules(
+                [{"slot": slot, "name": module_name} for slot, (_, module_name) in original_modules.items()],
+                check_run_status=False)
                     
             # Step 2: Load labware
             # We know the run exists because _create_run just created it, so skip status checks

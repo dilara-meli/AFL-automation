@@ -11,6 +11,7 @@ from AFL.automation.vision.AmcrestNetworkCamera import AmcrestNetworkCamera
 
 
 camera_module = importlib.import_module("AFL.automation.vision.AmcrestNetworkCamera")
+recording_module = importlib.import_module("AFL.automation.vision.CameraHelper")
 
 
 class FakeCapture:
@@ -208,7 +209,7 @@ def test_misreported_stream_frame_rate_uses_configured_fps(driver, backend, fps)
     backend.settings["fps"] = fps
     driver.config["fps"] = 12
     driver.start(record=True)
-    assert driver._session.fps == 12
+    assert driver._session.recording.fps == 12
     assert driver.end()["saved"] is True
 
 
@@ -301,22 +302,22 @@ def test_stream_loss_saves_partial_clip_and_reports_error(driver, backend):
 def test_failed_save_preserves_previous_clip_and_allows_retry(driver, monkeypatch):
     latest = driver.path / "AmcrestNetworkCamera_latest.mp4"
     latest.write_bytes(b"previous recording")
-    original_copy = camera_module.shutil.copyfile
+    original_copy = recording_module.shutil.copyfile
 
     def fail_copy(source, destination):
         Path(destination).write_bytes(b"incomplete copy")
         raise OSError("Destination is full")
 
     driver.start(record=True)
-    monkeypatch.setattr(camera_module.shutil, "copyfile", fail_copy)
+    monkeypatch.setattr(recording_module.shutil, "copyfile", fail_copy)
     with pytest.raises(OSError, match="Destination is full"):
         driver.end()
 
     assert latest.read_bytes() == b"previous recording"
-    assert not list(driver.path.glob(".amcrest-*.mp4"))
+    assert not list(driver.path.glob(".afl-video-*.mp4"))
     assert driver._session is not None
     assert not driver._session.worker.is_alive()
-    monkeypatch.setattr(camera_module.shutil, "copyfile", original_copy)
+    monkeypatch.setattr(recording_module.shutil, "copyfile", original_copy)
     assert driver.end(save_to_file="retry.mp4")["saved"] is True
 
 

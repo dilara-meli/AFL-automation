@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import math
 from pathlib import Path
-import os
 import threading
 import time
 import uuid
@@ -16,6 +15,11 @@ import lazy_loader as lazy
 
 from AFL.automation.APIServer.Driver import Driver
 from AFL.automation.vision.ImageProcessing import ImageProcessing
+from AFL.automation.vision.CameraHelper import (
+    CameraSession, FrameSizeChanged, VideoRecording, camera_capabilities, camera_status,
+    end_destination, end_result, positive_number, recording_settings, start_result,
+    stop_worker, validate_start, worker_running,
+)
 
 
 class USBWebcam(ImageProcessing, Driver):
@@ -38,6 +42,7 @@ class USBWebcam(ImageProcessing, Driver):
         "frame_timeout": 5.0,
         "server_threads": 8,
         "max_viewers": 3,
+        "max_recording_seconds": None,
     }
 
     def __init__(self, camera=None, overrides=None, name="USBWebcam",
@@ -68,6 +73,9 @@ class USBWebcam(ImageProcessing, Driver):
         self._actual = None
         self._server_threads = None
         self._container_device_name = None
+        self._session_lock = threading.RLock()
+        self._session = None
+        self._pending_recording = None
 
     def _route_path(self, route, **query):
         """Build a standalone or container-aware driver route."""
@@ -86,14 +94,10 @@ class USBWebcam(ImageProcessing, Driver):
             raise ValueError("resolution must be [width, height]")
         if any(isinstance(v, bool) or int(v) != v or v <= 0 for v in resolution):
             raise ValueError("resolution must contain positive integers")
-        fps = float(self.config["fps"])
-        timeout = float(self.config["frame_timeout"])
+        fps = positive_number(self.config["fps"], "fps")
+        timeout = positive_number(self.config["frame_timeout"], "frame_timeout")
         warmup = float(self.config["warmup_seconds"])
         quality = self.config["jpeg_quality"]
-        if not math.isfinite(fps) or fps <= 0:
-            raise ValueError("fps must be finite and positive")
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("frame_timeout must be finite and positive")
         if not math.isfinite(warmup) or warmup < 0:
             raise ValueError("warmup_seconds must be finite and nonnegative")
         if isinstance(quality, bool) or int(quality) != quality or not 1 <= quality <= 100:
@@ -262,112 +266,206 @@ class USBWebcam(ImageProcessing, Driver):
         self._stop_capture()
         return {"streaming": False}
 
+    def _notify_waiters(self):
+        with self._condition:
+            self._condition.notify_all()
+
     def _stop_capture(self):
         with self._condition:
             self._streaming = False
-            self._capture_stop.set()
-            self._condition.notify_all()
-        if self._capture_thread is not None:
-            self._capture_thread.join(timeout=float(self.config["frame_timeout"]) + 1)
-            if self._capture_thread.is_alive():
-                raise RuntimeError("Camera worker did not stop; device read may be blocked")
-            self._capture_thread = None
+        stop_worker(self._capture_thread, self._capture_stop, float(self.config["frame_timeout"]) + 1,
+                    "Camera worker did not stop; device read may be blocked", notify=self._notify_waiters)
+        self._capture_thread = None
         with self._condition:
             self._frame = self._jpeg = None
 
+    @Driver.unqueued()
+    def get_camera_capabilities(self):
+        return camera_capabilities(browser_viewing=True, motion_tracking=False)
+
+    @Driver.queued()
+    def start(self, record=False, use_motion_tracking=False):
+        """Open shared live capture and optionally record MP4 until end()."""
+        validate_start(record, use_motion_tracking, supports_motion_tracking=False)
+        _, maximum = (recording_settings(self.config["fps"], self.config["max_recording_seconds"])
+                      if record else (None, None))
+        with self._session_lock:
+            if self._session is not None or self._pending_recording is not None:
+                raise RuntimeError("Call end() before starting another camera session")
+            self._session = CameraSession(stop_event=self._capture_stop)
+            try:
+                self.open()
+                self._session.worker = self._capture_thread
+                if record:
+                    self._begin_recording(None, maximum)
+                with self._condition:
+                    self._streaming = True
+            except Exception:
+                self._session = self._session if self._pending_recording is not None else None
+                self._stop_capture()
+                raise
+        return start_result(record, maximum, use_motion_tracking)
+
+    @Driver.queued()
+    def end(self, save_to_file=None):
+        """Close capture and save the finalized MP4; failed saves can be retried."""
+        with self._session_lock:
+            state = self._session.recording if self._session is not None else self._pending_recording
+            if self._session is None and state is None:
+                self._stop_capture()
+                return end_result(empty=True)
+            destination = end_destination(self.path, self.name, save_to_file, has_recording=state is not None)
+            try:
+                self._join_recording()
+            finally:
+                self._stop_capture()
+            if state is not None:
+                if state.fatal_error:
+                    raise RuntimeError(state.fatal_error)
+                state.save(destination)
+            result = end_result(state, destination)
+            with self._condition:
+                if state:
+                    self._last_recording = dict(result)
+                    self._last_saved_path = result["path"]
+                self._pending_recording = None
+                self._session = None
+            return result
+
     @Driver.queued()
     def start_recording(self, filename=None):
-        """Start background recording; its final result is returned by stop_recording."""
-        if self._record_thread is not None and self._record_thread.is_alive():
-            raise RuntimeError("A recording is already active")
-        path = self._output_path(filename, ".avi")
-        self.open()
-        frame = self._fresh_frame()
-        fps = float(self.config["fps"])
-        partial = path.with_name(f".{path.stem}.{uuid.uuid4().hex}.partial.avi")
+        """Compatibility command: record MP4 to a basename under output_dir."""
+        with self._session_lock:
+            if self._session is not None:
+                raise RuntimeError("Call end() before using legacy recording commands")
+            if self._pending_recording is not None:
+                raise RuntimeError("A recording is already active or awaiting finalization")
+            path = self._output_path(filename, ".mp4")
+            self.open()
+            return self._begin_recording(path)
+
+    def _begin_recording(self, path, maximum=None):
         cv = self._cv()
-        writer = cv.VideoWriter(str(partial), cv.VideoWriter_fourcc(*"MJPG"), fps,
-                                (frame.shape[1], frame.shape[0]))
-        if not writer.isOpened():
-            writer.release()
-            raise RuntimeError("Cannot open MJPEG AVI writer; check codec and output directory")
+        with self._condition:
+            frame = self._fresh_frame()
+            sequence = self._sequence
+        fps = float(self.config["fps"])
+        directory = path.parent if path is not None else self.path
+        try:
+            state = VideoRecording.open(cv, directory, self.name, frame, fps, maximum, path=path)
+        except Exception as exc:
+            raise RuntimeError(str(exc)) from exc
         with self._condition:
             self._record_stop.clear()
-            self._recording = {"recording": True, "filename": path.name, "path": str(path),
-                               "download_url": self._route_path("/download_recording", filename=path.name),
-                               "frame_count": 0, "duration": 0.0, "completed": False, "error": None}
+            self._recording = state.snapshot(recording=True)
+            self._recording["duration"] = 0.0
+            if path:
+                self._recording["download_url"] = self._route_path("/download_recording", filename=path.name)
             self._last_recording = None
+            self._pending_recording = state
+            if self._session is not None:
+                self._session.recording = state
             self._record_thread = threading.Thread(
-                target=self._record_loop, args=(writer, partial, path, fps),
+                target=self._record_loop, args=(state, sequence),
                 name=f"{self.name}-record", daemon=True)
             self._record_thread.start()
             return dict(self._recording)
 
-    def _record_loop(self, writer, partial, path, fps):
-        started = time.monotonic()
-        count = 0
-        error = None
-        shape = None
+    def _record_loop(self, state, sequence):
         try:
             while not self._record_stop.is_set():
-                frame = self._fresh_frame()
-                if shape is not None and frame.shape != shape:
-                    raise RuntimeError("Camera frame dimensions changed during recording")
-                shape = frame.shape
-                writer.write(frame)
-                count += 1
+                if state.reached_limit():
+                    break
                 with self._condition:
-                    self._recording.update(frame_count=count, duration=time.monotonic() - started)
-                self._record_stop.wait(max(0, started + count / fps - time.monotonic()))
+                    ready = self._condition.wait_for(
+                        lambda: self._sequence != sequence or self._record_stop.is_set()
+                        or self._capture_stop.is_set() or self._error,
+                        timeout=state.wait_timeout(float(self.config["frame_timeout"])))
+                    if self._error:
+                        state.error = self._error
+                        break
+                    if self._record_stop.is_set():
+                        break
+                    if state.reached_limit():
+                        break
+                    if not ready or self._capture_stop.is_set():
+                        state.error = "Camera frame timed out or capture stopped"
+                        break
+                    frame, sequence = self._frame.copy(), self._sequence
+                state.write(frame)
+                with self._condition:
+                    self._recording.update(frame_count=state.frame_count,
+                                           duration=state.elapsed_seconds,
+                                           duration_seconds=state.duration_seconds)
+                self._record_stop.wait(max(0, state.started + (state.frame_count - 1) / state.fps - time.monotonic()))
             if self._error:
-                raise RuntimeError(self._error)
-            if count == 0:
-                raise RuntimeError("Recording stopped before any frames were written")
+                state.error = self._error
+        except FrameSizeChanged as exc:
+            state.error = str(exc)
         except Exception as exc:
-            error = str(exc)
+            state.fatal_error = state.error = str(exc)
             self.log_error(f"Webcam recording failed: {exc}")
         finally:
             try:
-                writer.release()
-                if error is None:
-                    if not partial.is_file() or partial.stat().st_size == 0:
-                        raise RuntimeError("Video writer produced no file")
-                    # Publish without replacing a file created by another process.
-                    os.link(partial, path)
-                    partial.unlink()
+                state.finalize()
             except Exception as exc:
-                error = str(exc)
+                state.fatal_error = state.error = str(exc)
+            if state.capped:
+                try:
+                    self._stop_capture()
+                except Exception as exc:
+                    state.error = str(exc)
+            publication_error = None
+            if state.path is not None and not state.fatal_error:
+                try:
+                    state.publish()
+                except Exception as exc:
+                    publication_error = str(exc)
             with self._condition:
-                self._recording.update(recording=False, completed=error is None, error=error,
-                                       frame_count=count, duration=time.monotonic() - started)
-                self._last_recording = dict(self._recording)
+                self._recording.update(recording=False, completed=not state.error and state.saved,
+                                       saved=state.saved, error=state.error or publication_error,
+                                       frame_count=state.frame_count, duration=state.elapsed_seconds,
+                                       duration_seconds=state.duration_seconds, capped=state.capped)
+                state.result = dict(self._recording)
+                self._last_recording = dict(state.result)
                 self._recording = None
-                if error is None:
-                    self._last_saved_path = str(path)
+                if state.saved:
+                    self._last_saved_path = str(state.path)
                 self._condition.notify_all()
             self._record_stop.set()
 
+    def _join_recording(self):
+        stop_worker(self._record_thread, self._record_stop, float(self.config["frame_timeout"]) + 1,
+                    "Video writer did not stop; finalization is still pending", notify=self._notify_waiters)
+        self._record_thread = None
+
     @Driver.queued()
     def stop_recording(self):
-        """Finalize an active recording and return its result; safe to repeat."""
-        self._record_stop.set()
-        if self._record_thread is not None:
-            self._record_thread.join(timeout=float(self.config["frame_timeout"]) + 1)
-            if self._record_thread.is_alive():
-                raise RuntimeError("Video writer did not stop; finalization is still pending")
-            self._record_thread = None
-        with self._condition:
-            result = dict(self._last_recording) if self._last_recording else {"recording": False}
-        if result.get("error"):
-            raise RuntimeError(f"Recording failed: {result['error']}")
-        return result
+        """Finalize a legacy recording; canonical sessions use end()."""
+        with self._session_lock:
+            if self._session is not None:
+                raise RuntimeError("Use end() to finish this camera session")
+            self._join_recording()
+            state = self._pending_recording
+            if state is not None:
+                if state.fatal_error:
+                    raise RuntimeError(f"Recording failed: {state.fatal_error}")
+                if not state.saved:
+                    state.publish()
+                    state.result.update(saved=True, completed=state.error is None, error=state.error)
+                    self._last_recording = dict(state.result)
+                    self._last_saved_path = str(state.path)
+                self._pending_recording = None
+            with self._condition:
+                result = dict(self._last_recording) if self._last_recording else {"recording": False}
+            if result.get("error"):
+                raise RuntimeError(f"Recording failed: {result['error']}")
+            return result
 
     @Driver.queued()
     def record_video(self, duration, filename=None):
         """Record for finite positive seconds, blocking this queued task until finalized."""
-        duration = float(duration)
-        if not math.isfinite(duration) or duration <= 0:
-            raise ValueError("duration must be finite and positive seconds")
+        duration = positive_number(duration, "duration")
         self.start_recording(filename)
         self._record_stop.wait(duration)
         return self.stop_recording()
@@ -375,23 +473,27 @@ class USBWebcam(ImageProcessing, Driver):
     @Driver.queued()
     def close(self):
         """Finalize recording and stop capture, including when recording has failed."""
-        try:
-            self.stop_recording()
-        finally:
-            self._stop_capture()
+        if self._session is not None:
+            self.end()
+        else:
+            try:
+                self.stop_recording()
+            finally:
+                self._stop_capture()
         return {"closed": True}
 
     @Driver.unqueued()
     def get_camera_status(self):
         """Return cached camera, viewer, and recording state without hardware I/O."""
         with self._condition:
-            return {"connected": bool(self._capture_thread and self._capture_thread.is_alive()
-                                      and not self._capture_stop.is_set()),
-                    "streaming": self._streaming and not self._capture_stop.is_set(),
-                    "viewers": self._viewers, "capture_settings": self._actual,
-                    "error": self._error, "last_saved_path": self._last_saved_path,
-                    "recording": dict(self._recording) if self._recording else None,
-                    "last_recording": dict(self._last_recording) if self._last_recording else None}
+            return camera_status(
+                connected=self._session.connected if self._session is not None
+                          else worker_running(self._capture_thread, self._capture_stop),
+                recording=self._recording, last_recording=self._last_recording, error=self._error,
+                pending_finalization=self._pending_recording and not self._recording
+                                     and not self._pending_recording.saved,
+                streaming=self._streaming and not self._capture_stop.is_set(),
+                viewers=self._viewers, capture_settings=self._actual, last_saved_path=self._last_saved_path)
 
     def status(self):
         return self.get_camera_status()
@@ -409,8 +511,12 @@ class USBWebcam(ImageProcessing, Driver):
     def list_recordings(self):
         """List finalized recordings, including files saved during earlier sessions."""
         directory = self._output_dir()
+        paths = set(directory.glob("*.mp4")) | set(directory.glob("*.avi"))
+        latest = self.path / f"{self.name}_latest.mp4"
+        if latest.exists():
+            paths.add(latest)
         return [{"filename": p.name, "size_bytes": p.stat().st_size}
-                for p in sorted(directory.glob("*.avi"))
+                for p in sorted(paths)
                 if not p.name.startswith(".") and not p.is_symlink() and p.is_file()]
 
     @Driver.unqueued(render_hint="response")
@@ -422,7 +528,7 @@ class USBWebcam(ImageProcessing, Driver):
         feed = url_for("camera_feed", **route_kwargs)
         return Response(f'<!doctype html><html><head><title>USBWebcam</title></head>'
                         f'<body><h1>USBWebcam</h1><img src="{feed}" alt="Live webcam feed" '
-                        'style="max-width:100%;height:auto"><p>Start streaming with your AFL client '
+                        'style="max-width:100%;height:auto"><p>Call start() with your AFL client '
                         'before opening this page.</p></body></html>', mimetype="text/html")
 
     @Driver.unqueued(render_hint="response")
@@ -466,16 +572,17 @@ class USBWebcam(ImageProcessing, Driver):
 
     @Driver.unqueued(render_hint="response")
     def download_recording(self, filename=None, **kwargs):
-        """Download a finalized AVI using a basename restricted to output_dir."""
-        if not isinstance(filename, str) or not filename or Path(filename).name != filename or filename.startswith(".") or "\\" in filename or Path(filename).suffix.lower() != ".avi":
-            abort(400, description="filename must be an AVI basename")
-        path = self._output_dir() / filename
+        """Download a finalized MP4, an older AVI, or the canonical latest clip."""
+        if not isinstance(filename, str) or not filename or Path(filename).name != filename or filename.startswith(".") or "\\" in filename or Path(filename).suffix.lower() not in (".mp4", ".avi"):
+            abort(400, description="filename must be an MP4 or AVI basename")
+        latest = self.path / f"{self.name}_latest.mp4"
+        path = latest if filename == latest.name and (latest.exists() or latest.is_symlink()) else self._output_dir() / filename
         with self._condition:
             if self._recording and self._recording["path"] == str(path):
                 abort(409, description="Recording has not been finalized")
         if path.is_symlink() or not path.is_file():
             abort(404, description="Recording not found")
-        return send_file(path, mimetype="video/x-msvideo", as_attachment=True, download_name=filename)
+        return send_file(path, mimetype="video/mp4" if path.suffix.lower() == ".mp4" else "video/x-msvideo", as_attachment=True, download_name=filename)
 
 
 _DEFAULT_CUSTOM_CONFIG = {"_classname": "AFL.automation.vision.USBWebcam.USBWebcam", "overrides": {}}

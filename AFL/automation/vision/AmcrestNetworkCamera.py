@@ -2,13 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-import math
-from pathlib import Path
-import shutil
-import tempfile
+from dataclasses import dataclass
 import threading
-import time
 from urllib.parse import quote
 
 import lazy_loader as lazy
@@ -16,6 +11,10 @@ import requests
 from requests.auth import HTTPDigestAuth
 
 from AFL.automation.APIServer.Driver import Driver
+from AFL.automation.vision.CameraHelper import (
+    CameraSession, FrameSizeChanged, VideoRecording, camera_capabilities, camera_status,
+    end_destination, end_result, positive_number, recording_settings, start_result, validate_start,
+)
 
 
 class _MotionTracking:
@@ -70,20 +69,9 @@ class _MotionTracking:
 
 
 @dataclass
-class _CameraSession:
-    capture: object
-    read_timeout_ms: int
-    frame_shape: tuple
-    writer: object = None
-    temporary_directory: object = None
-    fps: float = 0.0
-    frame_limit: int = 0
-    deadline: float = 0.0
-    frame_count: int = 0
-    capped: bool = False
-    error: str = None
-    stop_event: threading.Event = field(default_factory=threading.Event)
-    worker: threading.Thread = None
+class _CameraSession(CameraSession):
+    capture: object = None
+    read_timeout_ms: int = 0
     motion_tracking: _MotionTracking = None
 
 
@@ -127,16 +115,35 @@ class AmcrestNetworkCamera(Driver):
         "http_timeout_seconds": 5,
     }
 
-    def __init__(self, overrides=None, afl_home=None):
+    def __init__(self, overrides=None, afl_home=None, name="AmcrestNetworkCamera"):
         Driver.__init__(
             self,
-            name="AmcrestNetworkCamera",
+            name=name,
             defaults=self.gather_defaults(),
             overrides=overrides,
             afl_home=afl_home,
         )
         self._session = None
         self._session_lock = threading.Lock()
+        self._last_recording = None
+
+    @Driver.unqueued()
+    def get_camera_capabilities(self):
+        return camera_capabilities(browser_viewing=False, motion_tracking=True)
+
+    @Driver.unqueued()
+    def get_camera_status(self):
+        """Describe cached session state without camera I/O."""
+        session = self._session
+        connected = session.connected if session else False
+        recording = (session.recording.snapshot(recording=connected, error=session.error)
+                     if session and session.recording else None)
+        return camera_status(connected=connected, recording=recording,
+                             pending_finalization=session is not None and not connected,
+                             error=session.error if session else None, last_recording=self._last_recording)
+
+    def status(self):
+        return self.get_camera_status()
 
     def _rtsp_url(self):
         host = str(self.config["host"]).strip()
@@ -170,21 +177,14 @@ class AmcrestNetworkCamera(Driver):
             str(self.config["username"]),
             str(self.config["password"]),
             int(self.config["channel"]),
-            self._positive_number(self.config["http_timeout_seconds"], "http_timeout_seconds"),
+            positive_number(self.config["http_timeout_seconds"], "http_timeout_seconds"),
         )
-
-    @staticmethod
-    def _positive_number(value, name):
-        number = float(value)
-        if not math.isfinite(number) or number <= 0:
-            raise ValueError(f"{name} must be a finite positive number")
-        return number
 
     @staticmethod
     def _release_session(session):
         try:
-            if session.writer is not None:
-                session.writer.release()
+            if session.recording is not None:
+                session.recording.finalize()
         finally:
             if session.capture is not None:
                 session.capture.release()
@@ -192,11 +192,7 @@ class AmcrestNetworkCamera(Driver):
     def _run_session(self, session):
         try:
             while not session.stop_event.is_set():
-                if session.writer is not None and (
-                    time.monotonic() >= session.deadline
-                    or session.frame_count >= session.frame_limit
-                ):
-                    session.capped = True
+                if session.recording is not None and session.recording.reached_limit():
                     break
                 ok, frame = session.capture.read()
                 if session.stop_event.is_set():
@@ -204,15 +200,12 @@ class AmcrestNetworkCamera(Driver):
                 if not ok or frame is None:
                     session.error = "Camera stream ended or timed out."
                     break
-                if session.writer is not None:
-                    if time.monotonic() >= session.deadline:
-                        session.capped = True
+                if session.recording is not None:
+                    if session.recording.reached_limit():
                         break
-                    if frame.shape != session.frame_shape:
-                        session.error = "Camera frame dimensions changed during recording."
-                        break
-                    session.writer.write(frame)
-                    session.frame_count += 1
+                    session.recording.write(frame)
+        except FrameSizeChanged as exc:
+            session.error = str(exc)
         except Exception:
             # Backend exceptions can include the authenticated RTSP URL.
             session.error = "Camera session failed while reading or writing video."
@@ -235,26 +228,17 @@ class AmcrestNetworkCamera(Driver):
         ended first, even if its recording has already reached the time limit.
         ``use_motion_tracking`` selects native camera tracking for this session.
         """
-        if not isinstance(record, bool):
-            raise ValueError("record must be a boolean")
-        if not isinstance(use_motion_tracking, bool):
-            raise ValueError("use_motion_tracking must be a boolean")
+        validate_start(record, use_motion_tracking, supports_motion_tracking=True)
         with self._session_lock:
             if self._session is not None:
                 raise RuntimeError("Call end() before starting another camera session.")
             url = self._rtsp_url()
-            open_timeout_ms = int(self._positive_number(self.config["open_timeout_ms"], "open_timeout_ms"))
-            read_timeout_ms = int(self._positive_number(self.config["read_timeout_ms"], "read_timeout_ms"))
+            open_timeout_ms = int(positive_number(self.config["open_timeout_ms"], "open_timeout_ms"))
+            read_timeout_ms = int(positive_number(self.config["read_timeout_ms"], "read_timeout_ms"))
             if min(open_timeout_ms, read_timeout_ms) < 1:
                 raise ValueError("Camera timeouts must be at least one millisecond")
-            max_seconds = (
-                self._positive_number(self.config["max_recording_seconds"], "max_recording_seconds")
-                if record else None
-            )
-            fps = self._positive_number(self.config["fps"], "fps") if record else None
-            frame_limit = int(max_seconds * fps) if record else 0
-            if record and frame_limit < 1:
-                raise ValueError("max_recording_seconds must allow at least one video frame")
+            fps, max_seconds = (recording_settings(self.config["fps"], self.config["max_recording_seconds"],
+                                                   allow_unlimited=False) if record else (None, None))
             cv2 = lazy.load("cv2", require="AFL-automation[vision]")
             capture = None
             session = None
@@ -279,28 +263,13 @@ class AmcrestNetworkCamera(Driver):
                         "port and OpenCV FFmpeg support."
                     ) from None
 
-                session = _CameraSession(capture, read_timeout_ms, frame.shape)
+                session = _CameraSession(capture=capture, read_timeout_ms=read_timeout_ms)
                 session.motion_tracking = self._motion_tracking_control()
                 session.motion_tracking.apply(use_motion_tracking)
                 if record:
                     # Amcrest RTSP headers can report 100 FPS for a 30 FPS
                     # stream. Encode at the configured camera rate instead.
-                    session.fps = fps
-                    session.frame_limit = frame_limit
-                    session.temporary_directory = tempfile.TemporaryDirectory(
-                        prefix="amcrest-", dir=str(self.path)
-                    )
-                    session.writer = cv2.VideoWriter(
-                        str(Path(session.temporary_directory.name) / "recording.mp4"),
-                        cv2.VideoWriter_fourcc(*"mp4v"),
-                        fps,
-                        (frame.shape[1], frame.shape[0]),
-                    )
-                    if not session.writer.isOpened():
-                        raise RuntimeError("OpenCV could not open an MP4 video writer.")
-                    session.writer.write(frame)
-                    session.frame_count = 1
-                    session.deadline = time.monotonic() + max_seconds
+                    session.recording = VideoRecording.open(cv2, self.path, self.name, frame, fps, max_seconds)
 
                 session.worker = threading.Thread(
                     target=self._run_session,
@@ -325,31 +294,12 @@ class AmcrestNetworkCamera(Driver):
                             raise RuntimeError(
                                 "Camera startup failed and motion tracking could not be restored; retry end()."
                             ) from None
-                        if session.temporary_directory is not None:
-                            session.temporary_directory.cleanup()
+                        if session.recording is not None:
+                            session.recording.cleanup()
                 elif capture is not None:
                     capture.release()
                 raise
-            return {
-                "started": True,
-                "recording": record,
-                "max_recording_seconds": max_seconds,
-                "use_motion_tracking": use_motion_tracking,
-            }
-
-    @staticmethod
-    def _save_video(source, destination):
-        """Replace a destination only after a complete copy, including across disks."""
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            prefix=".amcrest-", suffix=".mp4", dir=str(destination.parent), delete=False
-        ) as temporary_file:
-            staging_path = Path(temporary_file.name)
-        try:
-            shutil.copyfile(source, staging_path)
-            staging_path.replace(destination)
-        finally:
-            staging_path.unlink(missing_ok=True)
+            return start_result(record, max_seconds, use_motion_tracking)
 
     @Driver.queued()
     def end(self, save_to_file=None):
@@ -362,45 +312,20 @@ class AmcrestNetworkCamera(Driver):
         with self._session_lock:
             session = self._session
             if session is None:
-                return {"started": False, "recording": False, "saved": False, "path": None}
-            destination = None
-            if save_to_file is not None:
-                if session.writer is None:
-                    raise ValueError("This session has no recording; use start(record=True) to record.")
-                destination = Path(save_to_file).expanduser()
-                if destination.suffix.lower() != ".mp4":
-                    raise ValueError("save_to_file must be an MP4 filename ending in .mp4")
-                if not destination.is_absolute():
-                    destination = self.path / destination
-            elif session.writer is not None:
-                destination = self.path / "AmcrestNetworkCamera_latest.mp4"
-
-            session.stop_event.set()
-            if session.worker is not None:
-                tracking_timeout = session.motion_tracking.timeout if session.motion_tracking is not None else 0
-                session.worker.join(timeout=session.read_timeout_ms / 1000 + 4 * tracking_timeout + 2)
-                if session.worker.is_alive():
-                    raise RuntimeError("Camera is still stopping; retry end() after the camera timeouts.")
+                return end_result(empty=True)
+            destination = end_destination(self.path, self.name, save_to_file,
+                                          has_recording=session.recording is not None)
+            tracking_timeout = session.motion_tracking.timeout if session.motion_tracking is not None else 0
+            session.stop(session.read_timeout_ms / 1000 + 4 * tracking_timeout + 2,
+                         "Camera is still stopping; retry end() after the camera timeouts.")
             if session.motion_tracking is not None and session.motion_tracking.restore_pending:
                 session.motion_tracking.restore()
             if destination is not None:
-                source = Path(session.temporary_directory.name) / "recording.mp4"
-                if not source.is_file() or source.stat().st_size == 0:
-                    raise RuntimeError("The camera did not produce an MP4 file.")
-                self._save_video(source, destination)
-            result = {
-                "started": False,
-                "recording": False,
-                "saved": destination is not None,
-                "path": str(destination) if destination is not None else None,
-                "frame_count": session.frame_count,
-                "duration_seconds": session.frame_count / session.fps if session.fps else 0,
-                "capped": session.capped,
-                "error": session.error,
-            }
-            if session.temporary_directory is not None:
-                session.temporary_directory.cleanup()
+                session.recording.save(destination)
+            result = end_result(session.recording, destination, error=session.error)
             self._session = None
+            if result["saved"]:
+                self._last_recording = dict(result)
             return result
 
 

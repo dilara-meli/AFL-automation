@@ -3,9 +3,20 @@ import pathlib
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from AFL.automation.shared.samplecells import NeutronSampleCell, ScrewCapVial
 from AFL.automation.vision.RGBCamera import RGBCamera
+from test.test_image_processing import FakeCV2
+
+
+@pytest.fixture(autouse=True)
+def fake_rgb_camera_backend(monkeypatch):
+    """Exercise RGB processing without opening a physical camera on construction."""
+    monkeypatch.setattr(
+        "AFL.automation.vision.RGBCamera.lazy",
+        SimpleNamespace(load=lambda *args, **kwargs: FakeCV2()),
+    )
 
 
 def test_build_dataset_includes_tiled_ready_rgb_image():
