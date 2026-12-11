@@ -343,9 +343,37 @@ class APIServer:
             name = fn
             kwarg_add = self.driver.unqueued.decorator_kwargs[fn]
             response_function = None
-            response_function = lambda fn=fn,kwarg_add=kwarg_add: self.render_unqueued(getattr(self.driver,fn),kwarg_add)
+            response_function = lambda fn=fn,kwarg_add=kwarg_add: self._render_driver_unqueued(fn,kwarg_add)
             self.app.logger.debug(f'Adding route {route} for function named {name} with baked-in kwargs {kwarg_add}')
             self.app.add_url_rule(route,name,response_function,methods=['GET'])
+
+    def _resolve_unqueued_target(self, fn_name, task):
+        """Select a child driver for an unqueued call when ``device`` is set."""
+        call_kwargs = dict(task)
+        device = call_kwargs.pop('device', None)
+        if device is not None:
+            target = self.driver.resolve_device(device)
+        elif callable(getattr(self.driver, fn_name, None)):
+            target = self.driver
+        else:
+            # Composite drivers may default to their sole child.
+            target = self.driver.resolve_device(None)
+        try:
+            function = getattr(target, fn_name)
+        except AttributeError as exc:
+            raise ValueError(
+                f"No unqueued operation {fn_name!r} on device {getattr(target, 'name', device)!r}"
+            ) from exc
+        return function, call_kwargs
+
+    def _render_driver_unqueued(self, fn_name, decorator_kwargs):
+        task = self._normalize_driver_task(request.args)
+        function, call_kwargs = self._resolve_unqueued_target(fn_name, task)
+        return self.render_unqueued(
+            function,
+            decorator_kwargs,
+            request_kwargs=call_kwargs,
+        )
 
     def _make_json_safe(self, value):
         """Convert common scientific-Python values into Flask JSON values."""
@@ -407,7 +435,8 @@ class APIServer:
                 call_kwargs = dict(task)
                 call_kwargs.pop('r', None)
                 try:
-                    result = getattr(self.driver, fn_name)(**call_kwargs)
+                    function, call_kwargs = self._resolve_unqueued_target(fn_name, call_kwargs)
+                    result = function(**call_kwargs)
                     if isinstance(result, Response):
                         return result
                     return self._make_json_safe(result),200
@@ -509,13 +538,13 @@ class APIServer:
     def jupyterlite(self):
         return redirect('/static/jl/index.html')
 
-    def render_unqueued(self,func,kwargs_add,**kwargs):
+    def render_unqueued(self,func,kwargs_add,request_kwargs=None,**kwargs):
         '''Convert an unqueued return item into web-suitable output'''
         self.app.logger.info(f'Serving unqueued function: {func.__name__} received with decorator kwargs {kwargs_add}')
         kwargs.update(kwargs_add)
         # if request.json:
         #     kwargs.update(request.json)
-        kwargs.update(request.args)
+        kwargs.update(request.args if request_kwargs is None else request_kwargs)
         render_hint = kwargs['render_hint'] if 'render_hint' in kwargs else None
         result = func(**kwargs)
         ##result = lambda: func(**kwargs)

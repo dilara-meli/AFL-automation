@@ -176,6 +176,21 @@ def test_rgb_camera_initializes_without_the_optional_opencv_dependency(monkeypat
         driver.open()
 
 
+def test_rgb_camera_accepts_a_custom_driver_name(monkeypatch):
+    fake_cv2 = FakeCV2()
+    monkeypatch.setattr(
+        "AFL.automation.vision.RGBCamera.lazy.load", lambda *args, **kwargs: fake_cv2
+    )
+
+    driver = RGBCamera(
+        name="sample_rgb",
+        overrides={"background_capture_on_init": False, "camera_index": 2},
+    )
+
+    assert driver.name == "sample_rgb"
+    assert driver.filepath.name == "sample_rgb.config.json"
+
+
 def test_neutron_sample_cell_extracts_shared_crop_and_circle(monkeypatch):
     cell = NeutronSampleCell()
     image = np.zeros((6, 6, 3), dtype=np.uint8)
