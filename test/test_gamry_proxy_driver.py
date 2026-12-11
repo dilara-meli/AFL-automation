@@ -158,3 +158,29 @@ def test_client_login_is_skipped_without_username(monkeypatch):
 
     assert result['driver_status']['driver'] == 'remote-gamry'
     assert driver._proxy_clients['gamry'].logged_in_username == 'GamryProxyDriver'
+
+
+def test_run_dpv_forwards_explicit_drop_knock_controls(monkeypatch):
+    monkeypatch.setattr('AFL.automation.instrument.Gamry.GamryProxyDriver.Client', FakeClient)
+    driver = GamryProxyDriver(overrides={'server_ip': 'gamry-win', 'server_port': '5051'})
+    driver.runDPV(dpv_drop_knock_enabled=True, dpv_drop_knock_duration=0.02,
+                  dpv_drop_knock_polarity=True)
+    calls = driver._get_gamry_client().calls
+    payload = next(kwargs for name, kwargs, _ in calls if name == 'enqueue')
+    assert payload['dpv_drop_knock_enabled'] is True
+    assert payload['dpv_drop_knock_duration'] == 0.02
+    assert payload['dpv_drop_knock_polarity'] is True
+
+
+def test_run_swv_forwards_defaults_and_overrides(monkeypatch):
+    monkeypatch.setattr('AFL.automation.instrument.Gamry.GamryProxyDriver.Client', FakeClient)
+    driver = GamryProxyDriver(overrides={'server_ip': 'gamry-win', 'server_port': '5051'})
+    driver.runSWV(swv_frequency=50.0, extended_data=True)
+    payload = next(kwargs for name, kwargs, _ in driver._get_gamry_client().calls if name == 'enqueue')
+    assert payload['task_name'] == 'runSWV'
+    assert payload['swv_frequency'] == 50.0
+    assert payload['extended_data'] is True
+    assert payload['swv_initial_voltage'] == -1.0
+    assert payload['swv_step_size'] == 0.002
+    assert payload['swv_pulse_size'] == 0.025
+    assert 'swv_frequency' in driver.quickbar.function_info['runSWV']['qb']['params']
