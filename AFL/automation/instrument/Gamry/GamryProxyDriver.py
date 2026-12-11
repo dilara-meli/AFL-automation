@@ -85,8 +85,18 @@ class GamryProxyDriver(ProxyDriver):
     defaults['dpv_sample_period'] = 0.5
     defaults['dpv_pulse_time'] = 0.1
     defaults['dpv_noise_rejection'] = True
+    defaults['dpv_drop_knock_enabled'] = False
+    defaults['dpv_drop_knock_duration'] = 0.0
+    defaults['dpv_drop_knock_polarity'] = False
     defaults['dpv_irange_mode'] = 'fixed'
     defaults['dpv_max_current'] = 0.0003
+    # Native square-wave stripping voltammetry settings.
+    defaults['swv_initial_voltage'] = -1.0
+    defaults['swv_final_voltage'] = 0.0
+    defaults['swv_step_size'] = 0.002
+    defaults['swv_frequency'] = 25.0
+    defaults['swv_pulse_size'] = 0.025
+    defaults['extended_data'] = False
 
     @staticmethod
     def _quickbar_param(label: str, param_type: str, default: Any) -> Dict[str, Any]:
@@ -140,10 +150,21 @@ class GamryProxyDriver(ProxyDriver):
                 'dpv_pulse_size': cls._quickbar_param('Pulse Size (V)', 'float', config['dpv_pulse_size']),
                 'dpv_sample_period': cls._quickbar_param('Sample Period (s)', 'float', config['dpv_sample_period']),
                 'dpv_pulse_time': cls._quickbar_param('Pulse Time (s)', 'float', config['dpv_pulse_time']),
-                'dpv_noise_rejection': cls._quickbar_param('Noise Rejection', 'bool', config['dpv_noise_rejection']),
+                'dpv_drop_knock_enabled': cls._quickbar_param('Drop-knock Enabled', 'bool', config['dpv_drop_knock_enabled']),
+                'dpv_drop_knock_duration': cls._quickbar_param('Drop-knock Duration (s)', 'float', config['dpv_drop_knock_duration']),
+                'dpv_drop_knock_polarity': cls._quickbar_param('Drop-knock Polarity', 'bool', config['dpv_drop_knock_polarity']),
                 'dpv_irange_mode': cls._quickbar_param('Current Range Mode', 'text', config['dpv_irange_mode']),
                 'dpv_max_current': cls._quickbar_param('Maximum Current (A)', 'float', config['dpv_max_current']),
                 'current_range_mode': cls._quickbar_param('Current Range Mode', 'text', config['current_range_mode']),
+            }
+        if mode == 'swv':
+            return {
+                'swv_initial_voltage': cls._quickbar_param('Initial E (V)', 'float', config['swv_initial_voltage']),
+                'swv_final_voltage': cls._quickbar_param('Final E (V)', 'float', config['swv_final_voltage']),
+                'swv_step_size': cls._quickbar_param('Step Size (V)', 'float', config['swv_step_size']),
+                'swv_frequency': cls._quickbar_param('Frequency (Hz)', 'float', config['swv_frequency']),
+                'swv_pulse_size': cls._quickbar_param('Pulse Amplitude (V)', 'float', config['swv_pulse_size']),
+                'extended_data': cls._quickbar_param('Extended Data', 'bool', config['extended_data']),
             }
         raise ValueError(f'Unsupported quickbar mode: {mode}')
 
@@ -202,6 +223,7 @@ class GamryProxyDriver(ProxyDriver):
             ('runCA', 'ca'),
             ('runSine', 'sine'),
             ('runDPV', 'dpv'),
+            ('runSWV', 'swv'),
         ):
             function_info = self.quickbar.function_info.get(function_name)
             if function_info is not None:
@@ -256,9 +278,21 @@ class GamryProxyDriver(ProxyDriver):
                 'dpv_sample_period': float(self.config['dpv_sample_period'] if overrides.get('dpv_sample_period') is None else overrides['dpv_sample_period']),
                 'dpv_pulse_time': float(self.config['dpv_pulse_time'] if overrides.get('dpv_pulse_time') is None else overrides['dpv_pulse_time']),
                 'dpv_noise_rejection': self._coerce_bool(self.config['dpv_noise_rejection'] if overrides.get('dpv_noise_rejection') is None else overrides['dpv_noise_rejection']),
+                'dpv_drop_knock_enabled': self._coerce_bool(self.config['dpv_drop_knock_enabled'] if overrides.get('dpv_drop_knock_enabled') is None else overrides['dpv_drop_knock_enabled']),
+                'dpv_drop_knock_duration': float(self.config['dpv_drop_knock_duration'] if overrides.get('dpv_drop_knock_duration') is None else overrides['dpv_drop_knock_duration']),
+                'dpv_drop_knock_polarity': self._coerce_bool(self.config['dpv_drop_knock_polarity'] if overrides.get('dpv_drop_knock_polarity') is None else overrides['dpv_drop_knock_polarity']),
                 'dpv_irange_mode': str(self.config['dpv_irange_mode'] if overrides.get('dpv_irange_mode') is None else overrides['dpv_irange_mode']),
                 'dpv_max_current': float(self.config['dpv_max_current'] if overrides.get('dpv_max_current') is None else overrides['dpv_max_current']),
                 'current_range_mode': str(self.config['current_range_mode'] if overrides.get('current_range_mode') is None else overrides['current_range_mode']),
+            }
+        if mode == 'swv':
+            return {
+                'swv_initial_voltage': float(self.config['swv_initial_voltage'] if overrides.get('swv_initial_voltage') is None else overrides['swv_initial_voltage']),
+                'swv_final_voltage': float(self.config['swv_final_voltage'] if overrides.get('swv_final_voltage') is None else overrides['swv_final_voltage']),
+                'swv_step_size': float(self.config['swv_step_size'] if overrides.get('swv_step_size') is None else overrides['swv_step_size']),
+                'swv_frequency': float(self.config['swv_frequency'] if overrides.get('swv_frequency') is None else overrides['swv_frequency']),
+                'swv_pulse_size': float(self.config['swv_pulse_size'] if overrides.get('swv_pulse_size') is None else overrides['swv_pulse_size']),
+                'extended_data': str(self.config['extended_data'] if overrides.get('extended_data') is None else overrides['extended_data']).strip().lower() in {'true', '1', 'yes', 'on'},
             }
         raise ValueError(f'Unsupported measurement mode: {mode}')
 
@@ -356,6 +390,12 @@ class GamryProxyDriver(ProxyDriver):
     @Driver.queued()
     def runDPV(self, instrument_name: Optional[str] = None, **kwargs):
         return self._remote_dataset('runDPV', 'dpv', instrument_name=instrument_name, **kwargs)
+
+    @Driver.quickbar(qb={'button_text': 'Run square-wave stripping voltammetry', 'params': {}})
+    @Driver.queued()
+    def runSWV(self, instrument_name: Optional[str] = None, **kwargs):
+        """Run native SWV on the instrument host with a fixed 0.0003 A range."""
+        return self._remote_dataset('runSWV', 'swv', instrument_name=instrument_name, **kwargs)
 
 
 _DEFAULT_CUSTOM_CONFIG = {
