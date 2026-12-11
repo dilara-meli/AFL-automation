@@ -194,3 +194,75 @@ def test_failed_uvvis_grasp_preserves_placement_and_stops_before_retreat(monkeyp
     assert arm._placements[vial.name].station is station
     assert len(sdk.targets) == 9
     assert arm._command_error is not None
+
+
+@pytest.mark.parametrize("wrist_roll_deg", [0., 180.])
+@pytest.mark.parametrize("placement_offset,pickup_offset", [
+    ((10., -5., 2.), (0., 0., 0.)),
+    ((10., -5., 2.), (-3., 4., -6.)),
+    ((10., -5., 2.), (10., -5., 2.)),
+    ((0., 0., 0.), (-3., 4., -6.)),
+])
+def test_uvvis_pick_offset_is_independent_of_placement_and_preserves_vial_pose(
+    tmp_path, wrist_roll_deg, placement_offset, pickup_offset,
+):
+    config = yaml.safe_load((CONFIG_DIRECTORY / "uvvis.yaml").read_text())
+    config["locations"]["measure"]["xyz"] = [450, 75, 200]
+    path = tmp_path / "uvvis.yaml"
+    path.write_text(yaml.safe_dump(config))
+    station = UVVis(config_path=path)
+    sdk = MotionSDK(wrist_roll_deg)
+    arm = xArmManipulator(sdk=sdk, stations=[station], simulation=True)
+    vial = Vial("independent_offsets", height_mm=50.)
+    arm._capture_attachment(
+        vial, (.1, .15, .3, math.radians(wrist_roll_deg), 0., 0.),
+        (.095, .142, .255, 0., 0., 0.), grasp=5.,
+    )
+    placed = arm.station_operation(
+        "UVVis", "place", labware=vial, release=True, retreat=True,
+        tcp_offset_mm=list(placement_offset),
+    )
+    assert placed["success"], placed
+    assert sdk.targets[2][:3] == pytest.approx(
+        tuple(base + offset for base, offset in zip((450., 75., 200.), placement_offset)))
+    placed_pose = arm._placements[vial.name].pose
+
+    picked = arm.station_operation(
+        "UVVis", "pick", labware=vial, tcp_offset_mm=list(pickup_offset), retreat=True,
+    )
+
+    assert picked["success"], picked
+    assert sdk.targets[8][:3] == pytest.approx(
+        tuple(base + offset for base, offset in zip((450., 75., 200.), pickup_offset)))
+    # The new grip must describe the vial at its actual placed pose.
+    pickup_tcp = (*(value / 1000. for value in sdk.targets[8][:3]),
+                  *(math.radians(value) for value in sdk.targets[8][3:]))
+    assert arm._compose_pose(pickup_tcp, arm._attachment.tcp_to_object) == pytest.approx(placed_pose)
+    assert arm.attached_labware is vial
+    assert vial.name not in arm._placements
+    assert arm._station_context is None
+    assert sdk.targets[9][:3] == pytest.approx((450. + pickup_offset[0], 75. + pickup_offset[1], 300.))
+    assert sdk.targets[10][:3] == pytest.approx((450. + pickup_offset[0], 150., 300.))
+    assert sdk.targets[11][:3] == pytest.approx((100., 150., 300.))
+
+
+@pytest.mark.parametrize("offset", [(1., 2.), (0., 0., math.nan),
+                                    (math.inf, 0., 0.), ("bad", 0., 0.), "1,2,3"])
+def test_invalid_uvvis_pick_offset_fails_before_moving_and_keeps_placement(offset):
+    station = UVVis()
+    sdk = MotionSDK()
+    arm = xArmManipulator(sdk=sdk, stations=[station], simulation=True)
+    vial = Vial("invalid_offset", height_mm=50.)
+    arm._capture_attachment(vial, (.1, .15, .3, 0., 0., 0.), (.1, .15, .25, 0., 0., 0.), grasp=9.)
+    assert arm.station_operation("UVVis", "place", labware=vial, release=True, retreat=True)["success"]
+    previous_targets = list(sdk.targets)
+    placement = arm._placements[vial.name]
+
+    picked = arm.station_operation("UVVis", "pick", labware=vial, tcp_offset_mm=offset, retreat=True)
+
+    assert picked["success"] is False
+    assert "tcp_offset_mm" in picked["message"]
+    assert sdk.targets == previous_targets
+    assert arm.attached_labware is None
+    assert arm._placements[vial.name] is placement
+    assert vial.name in station._pickup_attachments

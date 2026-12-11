@@ -1396,7 +1396,8 @@ class UVVis(VialTurbidity):
     """Place and retrieve a vial at the UV-visible measurement location.
 
     The location remains ``measure``; spectra are collected by SeabreezeUVVis.
-    Pickup restores the grip geometry saved by placement, including TCP offsets.
+    Pickup restores the saved grip geometry. Omitted pickup TCP offsets reuse
+    the placement correction; explicit offsets replace it in robot-base XYZ mm.
     Supply a calibrated config_path to replace the packaged dummy geometry.
     """
 
@@ -1421,14 +1422,19 @@ class UVVis(VialTurbidity):
         )
         if result["success"] and attachment is not None:
             address = location.upper() if isinstance(location, str) else location
-            self._pickup_attachments[attachment.item.name] = (address, attachment)
+            self._pickup_attachments[attachment.item.name] = (
+                address, attachment, _offset_mm(tcp_offset_mm, name="tcp_offset_mm"))
         return result
 
     @station_operation
     def pick(self, arm, labware, location="measure", *, grasp=None,
-             grasp_offset_mm=None, hold_time_s=0., approach="vertical",
-             retreat=False, force=None, speed=None):
-        """Retrieve a previously released vial using the placement approach."""
+             grasp_offset_mm=None, tcp_offset_mm=None, hold_time_s=0.,
+             approach="vertical", retreat=False, force=None, speed=None):
+        """Retrieve a released vial with an optional independent XYZ correction.
+
+        tcp_offset_mm replaces the placement correction in robot-base mm.
+        None reuses placement; (0, 0, 0) selects the nominal pickup target.
+        """
         def perform():
             arm._ensure_station_context_clear()
             arm._validate_operation_flags(retreat=retreat)
@@ -1440,7 +1446,9 @@ class UVVis(VialTurbidity):
             if (record is None or record.station is not self or record.address != address
                     or saved is None or saved[0] != address or saved[1].item is not labware):
                 raise ValueError("UVVis pickup requires a saved placement of this vial at this location")
-            attachment = saved[1]
+            attachment, placement_offset = saved[1:]
+            correction = (placement_offset if tcp_offset_mm is None else
+                          _offset_mm(tcp_offset_mm, name="tcp_offset_mm"))
             width = self._resolve_grasp_width(
                 labware, attachment.grasp if grasp is None else grasp, grasp_offset_mm)
             pick_force, pick_speed = arm._resolve_gripper_settings(force=force, speed=speed)
@@ -1451,6 +1459,16 @@ class UVVis(VialTurbidity):
             entry = arm._step(
                 f"enter {self.name}", lambda: arm._enter(self, approach=selected, location=address))
             target = arm._compose_pose(record.pose, arm._inverse_pose(attachment.tcp_to_object))
+            nominal = (*tuple(target[i] - placement_offset[i] / 1000. for i in range(3)),
+                       *target[3:])
+            target = (*tuple(target[i] + (correction[i] - placement_offset[i]) / 1000.
+                             for i in range(3)), *target[3:])
+            source = ("saved placement correction" if tcp_offset_mm is None else
+                      "explicit additive correction")
+            arm._log_tcp_offset(
+                "UVVis pickup", self, address, labware, grasp=width, source=source,
+                base_offset_mm=correction, reference=nominal, final=nominal,
+                use_labware_offset=False, target=target)
             motion = StationMotion(
                 self, arm, entry, target, labware, record.pose, grasp=width,
                 hold_time_s=duration, force=pick_force, speed=pick_speed,

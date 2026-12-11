@@ -42,14 +42,16 @@ class FakeWriter:
         self.opened = opened
         self.released = False
         self.written = threading.Event()
-        self.path.write_bytes(b"AVI")
+        self.path.write_bytes(b"MP4")
+        self.frames = []
 
     def isOpened(self):
         return self.opened
 
     def write(self, frame):
-        if self.fail:
+        if self.fail and self.frames:
             raise OSError("disk full")
+        self.frames.append(frame.copy())
         with self.path.open("ab") as stream:
             stream.write(b"FRAME")
         self.written.set()
@@ -143,12 +145,12 @@ def test_recording_and_streaming_share_capture(webcam):
         driver.stop_streaming()
     result = driver.stop_recording()
     assert result["completed"] and result["frame_count"] > 0
-    assert Path(result["path"]).read_bytes().startswith(b"AVI")
+    assert Path(result["path"]).read_bytes().startswith(b"MP4")
     assert driver._capture_thread is worker and driver.status()["streaming"]
-    assert driver.list_recordings()[0]["filename"] == "sample.avi"
+    assert driver.list_recordings()[0]["filename"] == "sample.mp4"
     assert driver.stop_recording() == result
     with pytest.raises(FileExistsError):
-        driver.start_recording("sample.avi")
+        driver.start_recording("sample.mp4")
     assert cv.writers[-1].released
 
 
@@ -160,7 +162,7 @@ def test_invalid_duration_has_no_hardware_effect(webcam, duration):
     assert camera.reads == 0
 
 
-@pytest.mark.parametrize("name", ["../x.avi", "/x.avi", "x.mp4", ".hidden.avi", "a\\b.avi", ""])
+@pytest.mark.parametrize("name", ["../x.mp4", "/x.mp4", "x.avi", ".hidden.mp4", "a\\b.mp4", ""])
 def test_invalid_recording_filename(webcam, name):
     driver, camera, _ = webcam
     with pytest.raises(ValueError):
@@ -208,7 +210,7 @@ def test_encode_and_writer_open_failure(webcam):
         driver.open()
     cv.encode_ok = True
     cv.writer_opened = False
-    with pytest.raises(RuntimeError, match="Cannot open MJPEG"):
+    with pytest.raises(RuntimeError, match="Cannot open MP4"):
         driver.start_recording()
     assert cv.writers[-1].released
 
@@ -238,20 +240,21 @@ def test_feed_limits_and_disconnect(webcam, web):
 def test_download_validation_and_completion(webcam, web):
     driver, _, cv = webcam
     _, client = web
-    for name in ("../x.avi", ".hidden.avi", "x.mp4"):
+    for name in ("../x.mp4", ".hidden.mp4", "x.txt"):
         assert client.get("/download_recording", query_string={"filename": name}).status_code == 400
     assert client.get("/download_recording").status_code == 400
-    assert client.get("/download_recording?filename=missing.avi").status_code == 404
+    assert client.get("/download_recording?filename=missing.mp4").status_code == 404
     driver.start_recording("download")
     assert cv.writers[-1].written.wait(1)
-    assert client.get("/download_recording?filename=download.avi").status_code == 409
+    assert client.get("/download_recording?filename=download.mp4").status_code == 409
     driver.stop_recording()
-    response = client.get("/download_recording?filename=download.avi")
-    assert response.status_code == 200 and response.data.startswith(b"AVI")
+    response = client.get("/download_recording?filename=download.mp4")
+    assert response.status_code == 200 and response.data.startswith(b"MP4")
+    assert response.mimetype == "video/mp4"
     response.close()
-    link = driver._output_dir() / "link.avi"
-    link.symlink_to(driver._output_dir() / "download.avi")
-    assert client.get("/download_recording?filename=link.avi").status_code == 404
+    link = driver._output_dir() / "link.mp4"
+    link.symlink_to(driver._output_dir() / "download.mp4")
+    assert client.get("/download_recording?filename=link.mp4").status_code == 404
 
 
 def test_authenticated_queue_success_and_failure(webcam, web):
@@ -406,3 +409,204 @@ def test_close_finalizes_active_recording(webcam):
     assert state["last_recording"]["completed"]
     assert not state["connected"] and not state["streaming"]
     assert cv.writers[-1].released
+
+
+def test_start_end_saves_mp4_and_closes_capture(webcam, web):
+    driver, _, cv = webcam
+    _, client = web
+    latest = driver.path / "USBWebcam_latest.mp4"
+    latest.write_bytes(b"previous")
+    started = driver.start(record=True)
+    assert started["recording"] and driver.status()["streaming"]
+    assert latest.read_bytes() == b"previous"
+    with pytest.raises(RuntimeError, match="end"):
+        driver.start()
+    result = driver.end()
+    assert result["saved"] and result["frame_count"] >= 1
+    assert result["duration_seconds"] == result["frame_count"] / driver.config["fps"]
+    assert latest.read_bytes().startswith(b"MP4")
+    assert cv.writers[-1].released and not driver.status()["connected"]
+    assert not driver.status()["pending_finalization"]
+    response = client.get("/download_recording?filename=USBWebcam_latest.mp4")
+    assert response.status_code == 200 and response.mimetype == "video/mp4"
+    response.close()
+    assert driver.end()["saved"] is False
+
+
+def test_nonrecording_start_leaves_latest_untouched(webcam):
+    driver, _, _ = webcam
+    latest = driver.path / "USBWebcam_latest.mp4"
+    latest.write_bytes(b"previous")
+    driver.start()
+    with pytest.raises(ValueError, match="no recording"):
+        driver.end(save_to_file="experiment.mp4")
+    assert not driver.end()["saved"]
+    assert latest.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_end_explicit_destination_and_validation(webcam, tmp_path, absolute):
+    driver, _, _ = webcam
+    driver.start(record=True)
+    with pytest.raises(ValueError, match="MP4"):
+        driver.end(save_to_file="wrong.avi")
+    destination = tmp_path / "external" / "experiment.mp4" if absolute else Path("nested/experiment.mp4")
+    expected = destination if absolute else driver.path / destination
+    expected.parent.mkdir(parents=True)
+    expected.write_bytes(b"previous")
+    result = driver.end(save_to_file=str(destination))
+    assert result["path"] == str(expected)
+    assert expected.read_bytes().startswith(b"MP4")
+
+
+def test_canonical_save_failure_can_be_retried(webcam, monkeypatch):
+    driver, _, _ = webcam
+    module = importlib.import_module("AFL.automation.vision.CameraHelper")
+    original = module.shutil.copyfile
+    latest = driver.path / "USBWebcam_latest.mp4"
+    latest.write_bytes(b"previous")
+    driver.start(record=True)
+    def fail_copy(source, target):
+        Path(target).write_bytes(b"incomplete")
+        raise OSError("disk full")
+    monkeypatch.setattr(module.shutil, "copyfile", fail_copy)
+    with pytest.raises(OSError, match="disk full"):
+        driver.end()
+    assert latest.read_bytes() == b"previous"
+    assert driver.status()["pending_finalization"]
+    assert not list(driver.path.glob(".afl-video-*.mp4"))
+    monkeypatch.setattr(module.shutil, "copyfile", original)
+    assert driver.end(save_to_file="retry.mp4")["saved"]
+
+
+def test_canonical_disconnect_saves_partial_clip(webcam):
+    driver, camera, _ = webcam
+    driver.start(record=True)
+    camera.fail = True
+    driver._capture_thread.join(1)
+    result = driver.end()
+    assert result["saved"] and result["frame_count"] >= 1
+    assert "frame read failed" in result["error"]
+
+
+def test_configured_cap_closes_capture_until_end(webcam):
+    driver, _, _ = webcam
+    driver.config["max_recording_seconds"] = 0.06
+    driver.start(record=True)
+    driver._record_thread.join(1)
+    assert not driver._record_thread.is_alive()
+    assert not driver.status()["connected"] and driver.status()["pending_finalization"]
+    with pytest.raises(RuntimeError, match="end"):
+        driver.start()
+    result = driver.end()
+    assert result["capped"] and result["saved"]
+    assert result["duration_seconds"] <= 0.06
+
+
+@pytest.mark.parametrize("options", [{"record": "true"}, {"use_motion_tracking": True},
+                                    {"use_motion_tracking": "false"}])
+def test_invalid_start_does_not_open_hardware(webcam, options):
+    driver, camera, _ = webcam
+    with pytest.raises(ValueError):
+        driver.start(**options)
+    assert camera.reads == 0
+
+
+@pytest.mark.parametrize("maximum", [0, -1, float("nan"), float("inf"), 0.001])
+def test_invalid_cap_does_not_open_hardware(webcam, maximum):
+    driver, camera, _ = webcam
+    driver.config["max_recording_seconds"] = maximum
+    with pytest.raises(ValueError):
+        driver.start(record=True)
+    assert camera.reads == 0
+
+
+def test_recorder_does_not_repeat_cached_sequence(webcam, monkeypatch):
+    driver, camera, cv = webcam
+    entered, release = threading.Event(), threading.Event()
+    original = camera.read
+    def blocked_read():
+        if camera.reads:
+            entered.set()
+            release.wait(1)
+        return original()
+    monkeypatch.setattr(camera, "read", blocked_read)
+    try:
+        driver.start(record=True)
+        assert entered.wait(1)
+        threading.Event().wait(0.08)
+        assert len(cv.writers[-1].frames) == 1
+    finally:
+        release.set()
+        driver.end()
+
+
+def test_legacy_publication_race_preserves_destination(webcam):
+    driver, _, _ = webcam
+    started = driver.start_recording("raced")
+    path = Path(started["path"])
+    path.write_bytes(b"other process")
+    with pytest.raises(FileExistsError):
+        driver.stop_recording()
+    assert path.read_bytes() == b"other process"
+    result = driver.end(save_to_file="recovered.mp4")
+    assert result["saved"] and Path(result["path"]).read_bytes().startswith(b"MP4")
+
+
+def test_old_avi_remains_listed_and_downloadable(webcam, web):
+    driver, _, _ = webcam
+    _, client = web
+    directory = driver._output_dir()
+    directory.mkdir(parents=True)
+    (directory / "old.avi").write_bytes(b"old AVI")
+    assert driver.list_recordings()[0]["filename"] == "old.avi"
+    response = client.get("/download_recording?filename=old.avi")
+    assert response.status_code == 200 and response.mimetype == "video/x-msvideo"
+    response.close()
+    with pytest.raises(ValueError, match="mp4"):
+        driver.start_recording("new.avi")
+
+
+def test_usb_mp4_decodes_with_real_opencv(tmp_path):
+    cv = pytest.importorskip("cv2")
+    class SyntheticCamera(FakeCamera):
+        def read(self):
+            self.reads += 1
+            return True, np.full((48, 64, 3), self.reads % 255, dtype=np.uint8)
+    driver = USBWebcam(camera=SyntheticCamera(), opencv=cv,
+                       overrides={"warmup_seconds": 0, "max_recording_seconds": 0.1, "fps": 30})
+    try:
+        driver.start(record=True)
+        driver._record_thread.join(2)
+        result = driver.end()
+        capture = cv.VideoCapture(result["path"])
+        try:
+            assert capture.isOpened()
+            assert capture.get(cv.CAP_PROP_FPS) == pytest.approx(30)
+            count = 0
+            while True:
+                ok, frame = capture.read()
+                if not ok:
+                    break
+                assert frame.shape == (48, 64, 3)
+                count += 1
+            assert count == result["frame_count"]
+            assert count > 0
+        finally:
+            capture.release()
+    finally:
+        driver.close()
+
+
+def test_writer_constructor_failure_cleans_staging_and_allows_restart(webcam, monkeypatch):
+    driver, _, cv = webcam
+    def fail_writer(path, *args):
+        Path(path).write_bytes(b"incomplete")
+        raise RuntimeError("codec failed")
+    monkeypatch.setattr(cv, "VideoWriter", fail_writer)
+    with pytest.raises(RuntimeError, match="codec failed"):
+        driver.start(record=True)
+    assert not list(driver.path.glob(".*.partial.mp4"))
+    assert not driver.status()["connected"]
+    assert driver.start()["started"]
+    assert not driver.end()["saved"]

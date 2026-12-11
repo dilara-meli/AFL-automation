@@ -1,7 +1,9 @@
 import numpy as np
 import pytest
 import matplotlib.pyplot as plt
+from types import SimpleNamespace
 
+from AFL.automation.APIServer import APIServer
 from AFL.automation.APIServer.Driver import Driver
 from AFL.automation.shared.samplecells import NeutronSampleCell, SampleCell, ScrewCapVial
 from AFL.automation.vision.ImageProcessing import ImageProcessing
@@ -43,6 +45,15 @@ class FakeCV2:
         capture = FakeOpenCVCapture(camera_index)
         self.captures.append(capture)
         return capture
+
+
+@pytest.fixture(autouse=True)
+def fake_rgb_camera_backend(monkeypatch):
+    """RGB construction opens a camera; keep every test on an injected backend."""
+    monkeypatch.setattr(
+        "AFL.automation.vision.RGBCamera.lazy",
+        SimpleNamespace(load=lambda *args, **kwargs: FakeCV2()),
+    )
 
 
 def test_image_processing_crops_circular_region_and_calculates_rgb():
@@ -131,6 +142,7 @@ def test_rgb_camera_uses_image_processing_mixin_and_vision_loader(monkeypatch):
     configured_crop = driver._process_image(image, hough_radii=2)
 
     assert isinstance(driver, Driver)
+    assert isinstance(driver, ImageProcessing)
     assert isinstance(driver.sample_cell, (NeutronSampleCell, ImageProcessing))
     assert processed["avg_rgb"] == {"R": 10.0, "G": 20.0, "B": 30.0}
     assert processed["mask"].shape == (4, 4)
@@ -145,6 +157,31 @@ def test_rgb_camera_uses_image_processing_mixin_and_vision_loader(monkeypatch):
     assert "col_crop" not in driver.config
     assert "row_crop" not in _DEFAULT_CUSTOM_CONFIG["overrides"]
     assert "col_crop" not in _DEFAULT_CUSTOM_CONFIG["overrides"]
+
+
+def test_rgb_camera_image_processing_commands_are_callable_through_api():
+    driver = RGBCamera(overrides={"background_capture_on_init": False})
+    image = np.full((2, 3, 3), [10, 20, 30], dtype=np.uint8)
+    driver.dropbox = {"image": image, "background": image * 2}
+    server = APIServer("RGBCamera")
+    server.add_standard_routes()
+    server.create_queue(driver)
+    client = server.app.test_client()
+    try:
+        commands = client.get("/get_unqueued_commands").json
+        assert commands["measure_mean_rgb"]["args"] == ["image_uid"]
+        assert "measure_turbidity" in commands
+        assert "set_background" in client.get("/get_queued_commands").json
+        result = client.get("/measure_mean_rgb", query_string={"image_uid": "image"})
+        assert result.status_code == 200
+        assert result.json["avg_rgb"] == {"R": 10.0, "G": 20.0, "B": 30.0}
+        assert driver.execute(task_name="set_background", image_uid="background")["background_set"]
+        result = client.get("/measure_turbidity", query_string={"image_uid": "image"})
+        assert result.status_code == 200
+        assert result.json["turbidity_metric"] == pytest.approx(0.7533163536028865)
+        assert client.get("/get_unqueued_commands").json == commands
+    finally:
+        driver.close()
 
 
 def test_rgb_camera_opens_on_initialization_and_can_be_closed(monkeypatch):

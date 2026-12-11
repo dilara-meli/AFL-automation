@@ -37,6 +37,8 @@ class OT2Prepare(OT2HTTPDriver, PrepareDriver):
         "fixed_compositions": {},
         "stock_locations": {},  # Maps stock names to deck positions: {'stockH2O': '3A2'}
         "stock_transfer_params": {},  # Per-stock transfer parameters: {'stockH2O': {'mix_after': True}}
+        "discard_tips": False,  # Fresh tips per transfer plan; discard at mount switches and plan end.
+        "tip_prewet": None,  # Optional {location, repetitions, volume_ul (number or mount mapping)}.
         "catch_protocol": {},  # PipetteAction-formatted dict for catch transfer parameters
         "waste_protocol": {},  # PipetteAction-formatted dict for waste transfers
         # Ordered waste destinations.  Each entry requires ``location`` and a
@@ -759,6 +761,11 @@ class OT2Prepare(OT2HTTPDriver, PrepareDriver):
         True
         """
         transfer_params = self.get_transfer_params(stock_name)
+        if self._discard_tips_after_use():
+            for key in ("tip_location", "tip_locations"):
+                transfer_params.pop(key, None)
+            transfer_params.update(drop_tip=True, return_tip=False, force_new_tip=False)
+            return transfer_params, None
         selected_tip_location = self._select_stock_tip_location(
             stock_name=stock_name,
             volume_ul=volume_ul,

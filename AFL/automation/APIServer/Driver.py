@@ -6,32 +6,43 @@ import json
 import pathlib
 import uuid
 import os
+import copy
+from types import SimpleNamespace
 
 from AFL.automation.APIServer.DriverWebAppsMixin import DriverWebAppsMixin
 
-def makeRegistrar():
+def _command_info(func, kwargs):
+    parameters = list(inspect.signature(func).parameters.values())
+    args, defaults = [], []
+    for parameter in parameters:
+        if parameter.name == 'self' or parameter.kind in (
+                parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
+            continue
+        if parameter.default is parameter.empty:
+            args.append(parameter.name)
+        else:
+            defaults.append((parameter.name, parameter.default))
+    info = {'args': args, 'kwargs': defaults, 'doc': func.__doc__}
+    if 'qb' in kwargs:
+        info['qb'] = copy.deepcopy(kwargs['qb'])
+    return info
+
+
+def makeRegistrar(kind):
     functions = []
     decorator_kwargs = {}
     function_info = {}
     def registrarfactory(**kwargs):
         #print(f'Set up registrar-factory with registry {registry}...')
         def registrar(func):#,render_hint=None):  #kwarg = kwargs):
+            metadata = dict(getattr(func, '_afl_decorators', {}))
+            metadata[kind] = copy.deepcopy(kwargs)
+            func._afl_decorators = metadata
             if func.__name__ not in functions:
                 functions.append(func.__name__)
                 decorator_kwargs[func.__name__]=kwargs
         
-                argspec = inspect.getfullargspec(func)
-                if argspec.defaults is None:
-                    fargs = argspec.args
-                    fkwargs = []
-                else:
-                    fargs = argspec.args[:-len(argspec.defaults)]
-                    fkwargs = [(i,j) for i,j in zip(argspec.args[-len(argspec.defaults):],argspec.defaults)]
-                if fargs[0] == 'self':
-                    del fargs[0]
-                function_info[func.__name__] = {'args':fargs,'kwargs':fkwargs,'doc':func.__doc__}
-                if 'qb' in kwargs:
-                    function_info[func.__name__]['qb'] = kwargs['qb']
+                function_info[func.__name__] = _command_info(func, kwargs)
             return func  # normally a decorator returns a wrapped function, 
                          # but here we return func unmodified, after registering it
         return registrar
@@ -42,9 +53,9 @@ def makeRegistrar():
 
 
 class Driver(DriverWebAppsMixin):
-    unqueued = makeRegistrar()
-    queued = makeRegistrar()
-    quickbar = makeRegistrar()
+    unqueued = makeRegistrar('unqueued')
+    queued = makeRegistrar('queued')
+    quickbar = makeRegistrar('quickbar')
     # Mapping of url subpaths to filesystem directories containing static assets
     # Example: {'docs': '/path/to/docs', 'assets': pathlib.Path(__file__).parent / 'assets'}
     # Files will be served at /static/{subpath}/{filename}
@@ -100,6 +111,25 @@ class Driver(DriverWebAppsMixin):
         
         # collect inherited static directories
         self.static_dirs = self.gather_static_dirs()
+        self._build_command_registries()
+
+    def _build_command_registries(self):
+        """Describe this instance's effective methods, independent of import order."""
+        methods = {}
+        for cls in type(self).__mro__:
+            for name, method in vars(cls).items():
+                methods.setdefault(name, method)
+        for kind in ('queued', 'unqueued', 'quickbar'):
+            registry = SimpleNamespace(functions=[], decorator_kwargs={}, function_info={})
+            for name, method in methods.items():
+                metadata = getattr(method, '_afl_decorators', {})
+                if kind not in metadata:
+                    continue
+                kwargs = copy.deepcopy(metadata[kind])
+                registry.functions.append(name)
+                registry.decorator_kwargs[name] = kwargs
+                registry.function_info[name] = _command_info(method, kwargs)
+            setattr(self, kind, registry)
 
     def _set_log_level(self, log_level):
         """Set this driver's logger and its attached APIServer logger level."""
@@ -267,12 +297,13 @@ class Driver(DriverWebAppsMixin):
             sample_uuid = 'SAM-' + str(uuid.uuid4())
 
         kwargs.update({'sample_name':sample_name,'sample_uuid':sample_uuid})
-        self.data.update(kwargs)
 
-        # update the protected sample keys
+        # Protect new fields before writing so DataPacket stores them as sample
+        # metadata rather than transient data cleared at task finalization.
         keys = set(self.data.PROTECTED_SAMPLE_KEYS)
         keys.update(kwargs.keys())
         self.data.PROTECTED_SAMPLE_KEYS = list(keys)
+        self.data.update(kwargs)
         
         return kwargs
 

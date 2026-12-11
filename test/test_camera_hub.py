@@ -1,6 +1,7 @@
 """CameraHub tests use injected drivers and cameras only."""
 
 import json
+import importlib
 import os
 from pathlib import Path
 import subprocess
@@ -14,6 +15,9 @@ from AFL.automation.APIServer.Driver import Driver
 from AFL.automation.APIServer.data.DataTrashcan import DataTrashcan
 from AFL.automation.vision.CameraHub import CameraHub, _DEFAULT_CUSTOM_CONFIG
 from AFL.automation.vision.USBWebcam import USBWebcam
+from AFL.automation.vision.AmcrestNetworkCamera import AmcrestNetworkCamera
+from test.test_amcrest_network_camera import backend
+from test.test_usb_webcam import FakeCV as RecordingCV
 
 
 class FakeChild(Driver):
@@ -146,10 +150,10 @@ def test_unqueued_routes_select_independent_webcams(tmp_path):
         ]
 
         hub.refresh_quickbar()
-        quickbar = hub.quickbar.function_info["start_streaming"]["qb"]
-        assert quickbar["button_text"] == "Start Streaming"
-        assert quickbar["params"]["camera_name"]["label"] == "Camera Name"
-        assert quickbar["params"]["camera_name"]["default"] == "front"
+        quickbar = hub.quickbar.function_info["start"]["qb"]
+        assert quickbar["button_text"] == "Start"
+        assert quickbar["params"]["device"]["label"] == "Camera"
+        assert quickbar["params"]["device"]["default"] == "front"
 
         started = hub.execute(task_name="start_streaming", camera_name="front")
         assert started["viewer_url"] == "/camera_view?device=front"
@@ -246,4 +250,117 @@ runpy.run_module("AFL.automation.vision.CameraHub", run_name="__main__", alter_s
         text=True,
         timeout=30,
     )
+    assert result.returncode == 0, result.stderr
+
+
+def test_mixed_cameras_share_start_end_and_redacted_metadata(backend):
+    usb = USBWebcam(camera=FakeCamera(10), opencv=RecordingCV(), name="usb",
+                    overrides={"warmup_seconds": 0})
+    network = AmcrestNetworkCamera(name="network", overrides={
+        "host": "camera.example.invalid", "password": "private-camera-password"})
+    hub = CameraHub([usb, network])
+    hub.data = DataTrashcan()
+    hub.dropbox = {}
+    try:
+        assert "private-camera-password" not in json.dumps(hub.list_cameras())
+        assert network.config["password"] == "private-camera-password"
+        for name in ("usb", "network"):
+            hub.pre_execute(task_name="start", device=name, record=True)
+            assert hub.data["camera_name"] == name
+            assert hub.execute(task_name="start", device=name, record=True)["recording"]
+        assert all(hub.status()[name]["recording"] for name in ("usb", "network"))
+        results = hub.end_all()
+        for name, result in results.items():
+            assert result["saved"] and Path(result["path"]).suffix == ".mp4"
+            assert Path(result["path"]).name == f"{name}_latest.mp4"
+        assert backend.tracking.enabled
+    finally:
+        hub.end_all()
+
+
+def test_device_command_discovery_and_capabilities():
+    usb = USBWebcam(camera=FakeCamera(10), opencv=RecordingCV(), name="usb")
+    hub = CameraHub([usb, FakeChild("other")])
+    server = APIServer("CameraHub")
+    server.add_standard_routes()
+    server.create_queue(hub)
+    client = server.app.test_client()
+    commands = client.get("/get_queued_commands").json
+    assert commands["start"]["kwargs"] == [["record", False], ["use_motion_tracking", False]]
+    assert commands["end"]["kwargs"] == [["save_to_file", None]]
+    child_commands = client.get("/get_queued_commands?device=usb").json
+    assert child_commands["start_recording"]["kwargs"] == [["filename", None]]
+    assert "start" not in client.get("/get_queued_commands?device=other").json
+    assert client.get("/get_camera_capabilities?device=usb").json["video_format"] == "mp4"
+    with pytest.raises(ValueError, match="not available"):
+        hub.execute(task_name="start", device="other")
+    with pytest.raises(ValueError, match="device is required"):
+        hub.execute(task_name="start")
+
+
+def test_quickbars_are_independent():
+    first = CameraHub([FakeChild("first")], name="first_hub")
+    second = CameraHub([FakeChild("second")], name="second_hub")
+    first.refresh_quickbar()
+    second.refresh_quickbar()
+    assert first.quickbar.function_info["start"]["qb"]["params"]["device"]["default"] == "first"
+    assert second.quickbar.function_info["start"]["qb"]["params"]["device"]["default"] == "second"
+
+
+def test_end_all_attempts_children_after_failure():
+    class FailingChild(FakeChild):
+        def close(self):
+            self.closed = True
+            raise RuntimeError("cannot close")
+    first, second = FailingChild("first"), FakeChild("second")
+    hub = CameraHub([first, second])
+    with pytest.raises(RuntimeError, match="cannot close"):
+        hub.end_all()
+    assert first.closed and second.closed
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+def test_hub_validates_actual_server_worker_pool(monkeypatch, threaded):
+    cameras = [USBWebcam(camera=FakeCamera(10), opencv=RecordingCV(), name=name,
+                         overrides={"max_viewers": 4}) for name in ("first", "second")]
+    hub = CameraHub(cameras)
+    assert hub.config["server_threads"] == 10
+    with pytest.raises(ValueError, match="total max_viewers"):
+        hub.validate_server_threads(9)
+    module = importlib.import_module("AFL.automation.APIServer.APIServer")
+    monkeypatch.setattr(module, "_ADVERTISE_ZEROCONF", False)
+    monkeypatch.setattr(module, "_HAVE_WAITRESS", True)
+    calls = []
+    monkeypatch.setattr(module, "wsgi_serve", lambda app, **kwargs: calls.append(kwargs))
+    server = APIServer("CameraHub")
+    server.create_queue(hub)
+    monkeypatch.setattr(server, "init", lambda: None)
+    if threaded:
+        thread = server.run_threaded(use_waitress=True, start_thread=False)
+        thread.start()
+        thread.join(1)
+    else:
+        server.run(use_waitress=True)
+    assert calls[0]["threads"] == 10
+    assert all(camera._server_threads == 10 for camera in cameras)
+    with pytest.raises(ValueError, match="total max_viewers"):
+        server.run_threaded(use_waitress=True, start_thread=False, threads=9)
+
+
+@pytest.mark.parametrize("first", ["USBWebcam", "CameraHub"])
+def test_camera_import_order_does_not_change_signatures(tmp_path, first):
+    script = f'''
+import importlib
+importlib.import_module("AFL.automation.vision.{first}")
+from AFL.automation.vision.USBWebcam import USBWebcam
+from AFL.automation.vision.CameraHub import CameraHub
+camera = USBWebcam()
+hub = CameraHub([camera])
+assert camera.queued.function_info["start_recording"]["kwargs"] == [("filename", None)]
+assert hub.queued.function_info["start_recording"]["kwargs"] == [("camera_name", ""), ("filename", None)]
+assert hub.queued.function_info["start"]["kwargs"] == [("record", False), ("use_motion_tracking", False)]
+'''
+    environment = dict(os.environ, AFL_HOME=str(tmp_path / "isolated"))
+    result = subprocess.run([sys.executable, "-c", script], env=environment,
+                            capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr

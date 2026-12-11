@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import copy
 from urllib.parse import urlencode
 
 from AFL.automation.APIServer.Driver import Driver
@@ -37,10 +38,50 @@ class CameraHub(Driver):
         Driver.__init__(
             self,
             name=name,
-            defaults={"cameras": self._camera_config_snapshot()},
+            defaults={"cameras": self._camera_config_snapshot(),
+                      "server_threads": max(8, self._viewer_capacity() + 2)},
             overrides=overrides,
             useful_links=self._camera_useful_links(),
         )
+
+        # Include child operations, preferring hub signatures on name collisions.
+        for kind in ("queued", "unqueued"):
+            registry = getattr(self, kind)
+            for camera in self.cameras.values():
+                child = getattr(camera, kind)
+                for operation in child.functions:
+                    if operation not in registry.functions:
+                        registry.functions.append(operation)
+                        registry.decorator_kwargs[operation] = copy.deepcopy(child.decorator_kwargs[operation])
+                        registry.function_info[operation] = copy.deepcopy(child.function_info[operation])
+        self._sync_camera_config()
+
+    def _viewer_capacity(self):
+        capacity = 0
+        for camera in self.cameras.values():
+            viewers = camera.config.get("max_viewers", 0)
+            if isinstance(viewers, bool) or not isinstance(viewers, int) or viewers < 0:
+                raise ValueError("max_viewers must be a nonnegative integer")
+            capacity += viewers
+        return capacity
+
+    def validate_server_threads(self, threads):
+        if isinstance(threads, bool) or not isinstance(threads, int) or threads < self._viewer_capacity() + 2:
+            raise ValueError("server_threads must leave two workers beyond the total max_viewers")
+        for camera in self.cameras.values():
+            validate = getattr(camera, "validate_server_threads", None)
+            if validate is not None:
+                validate(threads)
+
+    @staticmethod
+    def _public_config(value):
+        if isinstance(value, dict):
+            return {key: "[redacted]" if any(word in key.lower() for word in
+                    ("password", "secret", "token", "credential")) else CameraHub._public_config(item)
+                    for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [CameraHub._public_config(item) for item in value]
+        return value
 
     def _camera_useful_links(self):
         """Build server-page links for children that provide a live viewer."""
@@ -63,7 +104,7 @@ class CameraHub(Driver):
         return {
             camera_name: {
                 "driver_class": self._class_name(camera),
-                "config": dict(camera.config.config),
+                "config": self._public_config(dict(camera.config.config)),
             }
             for camera_name, camera in self.cameras.items()
         }
@@ -125,7 +166,7 @@ class CameraHub(Driver):
         device = kwargs.get("device")
         if device is None and task_name in {"start_streaming", "start_recording"}:
             device = kwargs.get("camera_name")
-        if task_name in {"start_streaming", "start_recording"} and device is not None:
+        if task_name in {"start", "end", "start_streaming", "start_recording"}:
             camera = self.resolve_device(device)
         else:
             camera = self._camera_for_task(task_name, device)
@@ -134,18 +175,22 @@ class CameraHub(Driver):
             self.data["camera_name"] = camera.name
             self.data["camera_driver_class"] = self._class_name(camera)
 
-    @Driver.quickbar(
-        qb={
-            "button_text": "Start Streaming",
-            "params": {
-                "camera_name": {
-                    "label": "Camera Name",
-                    "type": "text",
-                    "default": "",
-                }
-            },
-        }
-    )
+    @Driver.quickbar(qb={"button_text": "Start", "params": {
+        "device": {"label": "Camera", "type": "text", "default": ""},
+        "record": {"label": "Record", "type": "bool", "default": False}}})
+    @Driver.queued()
+    def start(self, record=False, use_motion_tracking=False):
+        """Start the sole camera; use device when dispatching a multi-camera hub."""
+        return self.resolve_device().start(record=record, use_motion_tracking=use_motion_tracking)
+
+    @Driver.quickbar(qb={"button_text": "End", "params": {
+        "device": {"label": "Camera", "type": "text", "default": ""},
+        "save_to_file": {"label": "Save to file (optional)", "type": "text", "default": None}}})
+    @Driver.queued()
+    def end(self, save_to_file=None):
+        """End the sole camera; use device when dispatching a multi-camera hub."""
+        return self.resolve_device().end(save_to_file=save_to_file)
+
     @Driver.queued()
     def start_streaming(self, camera_name=""):
         """Start the live stream for a named camera."""
@@ -157,29 +202,31 @@ class CameraHub(Driver):
         return self.resolve_device(camera_name).start_recording(filename)
 
     def refresh_quickbar(self):
-        """Default the streaming control to the first configured camera."""
-        command = self.quickbar.function_info.get("start_streaming")
-        if command is not None:
-            command["qb"]["params"]["camera_name"]["default"] = next(iter(self.cameras))
+        for operation in ("start", "end"):
+            self.quickbar.function_info[operation]["qb"]["params"]["device"]["default"] = next(iter(self.cameras))
 
     @Driver.queued()
-    def close_all(self):
-        """Close every configured camera, attempting all cameras on failure."""
-        results = {}
-        errors = {}
+    def end_all(self):
+        """End all cameras, attempting every child even after a failure."""
+        results, errors = {}, {}
         for camera_name, camera in self.cameras.items():
             camera = self._bind_camera(camera)
-            close = getattr(camera, "close", None)
-            if close is None:
+            end = getattr(camera, "end", None) or getattr(camera, "close", None)
+            if end is None:
                 results[camera_name] = {"closed": False, "unsupported": True}
                 continue
             try:
-                results[camera_name] = close()
+                results[camera_name] = end()
             except Exception as exc:
                 errors[camera_name] = str(exc)
         if errors:
-            raise RuntimeError(f"Failed to close cameras: {errors}")
+            raise RuntimeError(f"Failed to end cameras: {errors}; completed: {results}")
         return results
+
+    @Driver.queued()
+    def close_all(self):
+        """Compatibility alias for end_all()."""
+        return self.end_all()
 
     @Driver.unqueued()
     def list_cameras(self):

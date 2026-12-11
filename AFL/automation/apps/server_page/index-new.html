@@ -383,7 +383,7 @@
                 if (input.attr('type') === 'checkbox') {
                     payload[field.name] = input.is(':checked');
                 } else {
-                    payload[field.name] = input.val();
+                    payload[field.name] = input.val() === '' && field.value === null ? null : input.val();
                 }
             }
 
