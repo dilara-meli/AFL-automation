@@ -514,7 +514,7 @@ class APIServer:
         # if request.json:
         #     kwargs.update(request.json)
         kwargs.update(request.args)
-        render_hint = kwargs.pop('render_hint', None)
+        render_hint = kwargs['render_hint'] if 'render_hint' in kwargs else None
         result = func(**kwargs)
         ##result = lambda: func(**kwargs)
 
