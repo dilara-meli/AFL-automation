@@ -1,10 +1,6 @@
-"""Instance command discovery must follow effective methods and target rendering."""
+"""Instance command discovery must follow effective methods."""
 
-from flask import Response
-
-from AFL.automation.APIServer import APIServer
 from AFL.automation.APIServer.Driver import Driver
-from AFL.automation.vision.CameraHub import CameraHub
 
 
 def test_effective_methods_have_independent_metadata():
@@ -32,27 +28,3 @@ def test_effective_methods_have_independent_metadata():
     assert "read_only" in first.unqueued.functions
     assert "read_only" not in second.unqueued.functions
     assert "start" not in first.queued.functions
-
-
-def test_unqueued_rendering_uses_selected_child_metadata():
-    class Text(Driver):
-        @Driver.unqueued(render_hint="html")
-        def shared_read(self):
-            return "<p>text camera</p>"
-
-    class Binary(Driver):
-        @Driver.unqueued(render_hint="response")
-        def shared_read(self):
-            return Response(b"video bytes", mimetype="video/mp4")
-
-    hub = CameraHub([Text("text"), Binary("binary")])
-    server = APIServer("CameraHub")
-    server.add_standard_routes()
-    server.create_queue(hub)
-    client = server.app.test_client()
-    text = client.get("/shared_read?device=text")
-    assert text.status_code == 200 and text.mimetype == "text/html"
-    assert b"text camera" in text.data
-    binary = client.get("/shared_read?device=binary")
-    assert binary.status_code == 200 and binary.mimetype == "video/mp4"
-    assert binary.data == b"video bytes"

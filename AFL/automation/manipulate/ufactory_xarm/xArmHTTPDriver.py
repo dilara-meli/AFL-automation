@@ -186,8 +186,21 @@ class xArmHTTPDriver(Driver):
         return self._labware_description(item)
 
     @Driver.queued()
-    def release(self):
-        return self._require_success("release", self.arm.release())
+    def release(self, release_steps=None, release_step_dwell_s=None):
+        """Release held labware; optional steps open the jaws gradually."""
+        return self._require_success("release", self.arm.release(
+            release_steps=release_steps, release_step_dwell_s=release_step_dwell_s))
+
+    @Driver.queued()
+    def hold_compliant(self, duration_s=10.0, motion_detection=False):
+        """Hold the arm in joint-teaching mode for duration_s (at most 60), then resume position control.
+
+        The arm can be moved by hand during the hold. motion_detection=False
+        disables the controller's manual-mode motion check (error C37); any
+        C37 raised anyway is cleared and listed in hold_errors_cleared.
+        """
+        return self._require_success("hold_compliant", self.arm.hold_compliant(
+            duration_s, motion_detection=motion_detection))
 
     @Driver.queued()
     def retreat(self):

@@ -128,6 +128,8 @@ class StationContext:
     retreat_waypoints: tuple
     release_allowed: bool = False
     hold_time_s: float = 0.
+    release_steps: int = 1
+    release_step_dwell_s: float = 0.
     phase: str = "at_target"
 
 
@@ -244,9 +246,15 @@ class xArmManipulator:
         self._current_station = None
         self._current_approach = None
         self._last_tcp_pose = None
+        # The SDK's own TCP speed, captured before a one-line override changes it.
+        self._sdk_tcp_speed = None
         self._attachment = None
         self._placements = {}
         self._station_context = None
+        # True while joint-teaching mode lets external forces move the arm.
+        self._compliant = False
+        # Controller errors cleared when a compliant hold ended, oldest first.
+        self.hold_errors_cleared = []
         self.command_log = []
         self._operation_steps = []
         self._operation_step = "initialize"
@@ -406,6 +414,131 @@ class xArmManipulator:
         result = self._check_code("read TCP", self._arm.get_position())
         return self._sdk_pose_to_si(result[1])
 
+    def _ensure_position_mode(self):
+        if self._compliant:
+            raise RuntimeError("arm is in a compliant hold; finish the paused station "
+                               "operation before commanding motion")
+
+    @_stop_on_error
+    def _set_compliant(self, enabled, *, motion_detection=True):
+        """Switch between position control and joint-teaching (compliant) mode.
+
+        In joint-teaching mode the controller compensates gravity with its
+        configured TCP payload and lets external forces move every joint, so
+        the gripper keeps its grasp without holding a commanded pose. The
+        controller accepts no motion commands until position mode returns.
+        motion_detection=False disables the controller's manual-mode motion
+        check (error C37), which trips when another device pushes the arm;
+        firmware older than 1.10 ignores it.
+        """
+        if type(motion_detection) is not bool:
+            raise ValueError("motion_detection must be a boolean")
+        mode = 2 if enabled else 0
+        if enabled:
+            # XArmAPI exposes the firmware as version_number, e.g. (2, 8, 2).
+            firmware = getattr(self._arm, "version_number", None)
+            if not motion_detection and isinstance(firmware, tuple) and tuple(firmware[:3]) < (1, 10, 0):
+                self.logger.warning(
+                    "Controller firmware is older than 1.10, so manual-mode motion detection "
+                    "stays on; error C37 may trip during the hold and is cleared when it ends")
+            self._record("set_mode", mode=mode, motion_detection=motion_detection)
+            result = self._arm.set_mode(mode, detection_param=0 if motion_detection else 1)
+        else:
+            self._record("set_mode", mode=mode)
+            result = self._arm.set_mode(mode)
+        self._check_code("set joint teaching mode" if enabled else "set position mode", result)
+        self._check_code("set ready state", self._arm.set_state(0))
+        self._compliant = True
+        if not enabled:
+            self._clear_hold_motion_error()
+        # The SDK reports success even when the controller flags an error, and
+        # its cached report lags the switch; wait for a clean, settled report
+        # so no motion is sent while an error from the hold is still visible.
+        self._wait_controller_settled(mode, "joint teaching" if enabled else "position control")
+        self._compliant = bool(enabled)
+        self._last_tcp_pose = self._read_tcp()
+        return self._last_tcp_pose
+
+    # C37 (abnormal movement in manual mode) is the expected result of another
+    # device pushing the arm during a compliant hold when manual-mode motion
+    # detection cannot be disabled. No other error is cleared.
+    _HOLD_RECOVERABLE_ERRORS = frozenset({37})
+
+    def _clear_hold_motion_error(self):
+        """Clear a C37 left by the compliant hold and restore position control."""
+        result = self._check_code("read controller error/warning", self._arm.get_err_warn_code())
+        error = result[1][0] if isinstance(result, (tuple, list)) and len(result) > 1 else 0
+        if error not in self._HOLD_RECOVERABLE_ERRORS:
+            return
+        self.logger.warning("Clearing controller error C%s (%s) raised during the compliant hold",
+                            error, self._describe_controller_error(error))
+        self._record("clear_hold_error", error=error)
+        self.hold_errors_cleared.append(error)
+        self._check_code("clear arm error", self._arm.clean_error())
+        self._check_code("clear arm warning", self._arm.clean_warn())
+        if not self.simulation:
+            self._check_code("enable arm", self._arm.motion_enable(enable=True))
+        self._check_code("set position mode", self._arm.set_mode(0))
+        self._check_code("set ready state", self._arm.set_state(0))
+
+    def hold_compliant(self, duration_s, *, motion_detection=False):
+        """Hold the arm in joint-teaching mode for duration_s, then resume position control.
+
+        Used to test the compliant hold away from any station: the arm can be
+        moved by hand while it lasts. motion_detection=False disables the
+        controller's manual-mode motion check (error C37), as the capper hold
+        does; a C37 raised anyway is cleared on return and reported in
+        hold_errors_cleared. Invalid arguments are rejected before any
+        command and do not stop later commands.
+        """
+        if type(motion_detection) is not bool:
+            raise ValueError("motion_detection must be a boolean")
+        if (isinstance(duration_s, bool) or not isinstance(duration_s, (int, float))
+                or not math.isfinite(duration_s) or not 0 < duration_s <= 60):
+            raise ValueError("duration_s must be a finite number of seconds in (0, 60]")
+        duration = float(duration_s)
+
+        def operation():
+            self._ensure_station_context_clear()
+            self._ensure_position_mode()
+            cleared = len(self.hold_errors_cleared)
+            before = self._step("read TCP before the compliant hold", self._read_tcp)
+            held = self._step("enter joint teaching mode", lambda: self._set_compliant(
+                True, motion_detection=motion_detection))
+            self._step(f"hold compliantly for {duration:g} s", lambda: time.sleep(duration))
+            after = self._step("resume position control", lambda: self._set_compliant(False))
+            return {"motion_detection": motion_detection, "duration_s": duration,
+                    "tcp_before": before, "tcp_held": held, "tcp_after": after,
+                    "hold_errors_cleared": self.hold_errors_cleared[cleared:]}
+        return self._run_operation("compliant hold", operation)
+
+    @staticmethod
+    def _describe_controller_error(code):
+        try:
+            from xarm.core.config.x_code import ControllerErrorCodeMap
+            return ControllerErrorCodeMap[code]["en"]["title"]
+        except Exception:
+            return "see the xArm controller error table"
+
+    def _wait_controller_settled(self, mode, label, timeout_s=2.):
+        deadline = time.monotonic() + timeout_s
+        while True:
+            reported = (getattr(self._arm, "mode", mode), getattr(self._arm, "state", 0),
+                        getattr(self._arm, "error_code", 0))
+            if reported[0] == mode and reported[1] not in (4, 5) and not reported[2]:
+                return
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(.05)
+        result = self._arm.get_err_warn_code()
+        fresh = result[1] if isinstance(result, (tuple, list)) and len(result) > 1 else result
+        error = reported[2] or (fresh[0] if isinstance(fresh, (tuple, list)) and fresh else 0)
+        detail = f"; controller error C{error}: {self._describe_controller_error(error)}" if error else ""
+        raise RuntimeError(
+            f"controller did not settle in {label} within {timeout_s:g} s "
+            f"(mode={reported[0]}, state={reported[1]}, error/warning={fresh}){detail}; "
+            "clear the error and recover the held vial by hand")
+
     def _check_cartesian_target(self, target):
         """Read-only endpoint IK/limit check; does not certify the intervening path."""
         target = pose(target)
@@ -425,6 +558,7 @@ class xArmManipulator:
 
     @_stop_on_error
     def _move_joints(self, target, station_name):
+        self._ensure_position_mode()
         target = _joint_pose(target, "joint target")
         self._record("move_joints", joint_angles_deg=list(target), station=station_name)
         options = {"wait": True, "is_radian": False}
@@ -438,16 +572,32 @@ class xArmManipulator:
         self._last_tcp_pose = self._read_tcp()
 
     @_stop_on_error
-    def _move_pose(self, target, station_name, *, intent="station motion"):
-        """Request an unblended Cartesian line with no joint-planning fallback."""
+    def _move_pose(self, target, station_name, *, intent="station motion", speed_mm_s=None):
+        """Request an unblended Cartesian line with no joint-planning fallback.
+
+        speed_mm_s overrides the configured arm speed for this line only.
+        """
+        self._ensure_position_mode()
         target = tuple(target)
         sdk_pose = self._si_pose_to_sdk(target)
-        self.logger.debug("%s: %s TCP target at %s (mm, deg): %s",
-                         self._operation_step, intent, station_name, sdk_pose)
-        self._record("move_tcp", pose=list(target), station=station_name, intent=intent)
+        if speed_mm_s is not None:
+            speed = speed_mm_s
+            if self.arm_speed_mm_s is None and self._sdk_tcp_speed is None:
+                # set_position reuses the last speed it was given, so remember
+                # the speed in effect before this override for later lines.
+                self._sdk_tcp_speed = self._arm.last_used_tcp_speed
+        elif self.arm_speed_mm_s is not None:
+            speed = self.arm_speed_mm_s
+        else:
+            speed = self._sdk_tcp_speed
+        self.logger.debug("%s: %s TCP target at %s (mm, deg): %s%s",
+                         self._operation_step, intent, station_name, sdk_pose,
+                         "" if speed_mm_s is None else f" at {speed_mm_s:g} mm/s")
+        self._record("move_tcp", pose=list(target), station=station_name, intent=intent,
+                     **({} if speed_mm_s is None else {"speed_mm_s": speed_mm_s}))
         options = {"wait": True, "radius": -1, "motion_type": 0}
-        if self.arm_speed_mm_s is not None:
-            options["speed"] = self.arm_speed_mm_s
+        if speed is not None:
+            options["speed"] = speed
         self._check_motion_code("move TCP", self._arm.set_position(*sdk_pose, **options))
         self._last_tcp_pose = self._read_tcp()
         self._log_motion_feedback(
@@ -561,9 +711,13 @@ class xArmManipulator:
                 if opened else width_mm)
 
     @_stop_on_error
-    def _set_gripper(self, *, opened, labware=None, grasp=None, force=None, speed=None):
+    def _set_gripper(self, *, opened, labware=None, grasp=None, force=None, speed=None, gap_mm=None):
+        """Open or close the gripper; gap_mm overrides the labware-derived jaw gap."""
         force, speed = self._resolve_gripper_settings(force=force, speed=speed)
-        gap_mm = self._gripper_gap(labware, opened=opened, grasp=grasp)
+        if gap_mm is None:
+            gap_mm = self._gripper_gap(labware, opened=opened, grasp=grasp)
+        elif self.gripper_type == "bio":
+            raise ValueError("BIO gripper uses full open/close commands, not a programmable jaw gap")
         if self.gripper_type == "bio":
             # BIO's public open/close API cannot target a labware-specific gap.
             gap_mm = self.gripper_span_mm if opened else 0.
@@ -740,7 +894,9 @@ class xArmManipulator:
     def _ensure_station_context_clear(self):
         context = self._station_context
         if context is not None:
-            next_action = "retreat()" if context.phase == "released" else "release() or retreat()"
+            next_action = ("retreat()" if context.phase == "released"
+                           else f"{context.station.name}.finish_engage()" if context.phase == "engaged"
+                           else "release() or retreat()")
             raise RuntimeError(
                 f"{context.operation} at {context.station.name} is paused in phase "
                 f"{context.phase!r}; call {next_action} before starting another "
@@ -754,10 +910,26 @@ class xArmManipulator:
         if type(retreat) is not bool:
             raise ValueError("retreat must be a boolean")
 
+    def _validate_release_profile(self, release_steps, release_step_dwell_s):
+        """Return a validated (steps, dwell_s) release profile."""
+        if (isinstance(release_steps, bool) or not isinstance(release_steps, int)
+                or release_steps < 1):
+            raise ValueError("release_steps must be a positive integer")
+        if (isinstance(release_step_dwell_s, bool)
+                or not isinstance(release_step_dwell_s, (int, float))
+                or not math.isfinite(release_step_dwell_s) or release_step_dwell_s < 0):
+            raise ValueError("release_step_dwell_s must be finite and nonnegative")
+        if release_steps > 1 and self.gripper_type == "bio":
+            raise ValueError("BIO gripper cannot release in steps; use release_steps=1")
+        return release_steps, float(release_step_dwell_s)
+
     def _set_station_context(self, station, operation, item, address, expected_pose,
                              entry_poses, approach, retreat_waypoints, *, retreat_rpy=None,
-                             release_allowed=False, hold_time_s=0.):
+                             release_allowed=False, hold_time_s=0., release_steps=1,
+                             release_step_dwell_s=0.):
         self._ensure_station_context_clear()
+        release_steps, release_step_dwell_s = self._validate_release_profile(
+            release_steps, release_step_dwell_s)
         self._station_context = StationContext(
             station=station,
             operation=operation,
@@ -771,6 +943,8 @@ class xArmManipulator:
             retreat_waypoints=tuple(tuple(waypoint) for waypoint in retreat_waypoints),
             release_allowed=release_allowed,
             hold_time_s=hold_time_s,
+            release_steps=release_steps,
+            release_step_dwell_s=release_step_dwell_s,
         )
         return self._station_context
 
@@ -803,10 +977,13 @@ class xArmManipulator:
                 f"(maximum error {linear_error_mm:.3f} mm, {angular_error_deg:.3f} deg)"
             )
 
-    def _release_station_context(self, *, verify_pose):
+    def _release_station_context(self, *, verify_pose, release_steps=None, release_step_dwell_s=None):
         context = self._station_context
         if context is None:
             raise RuntimeError("release requires an active station operation")
+        if context.phase == "engaged":
+            raise RuntimeError(f"{context.operation} at {context.station.name} is in a compliant "
+                               f"hold; call {context.station.name}.finish_engage() first")
         if not context.release_allowed:
             raise RuntimeError(f"{context.operation} at {context.station.name} cannot release labware")
         if context.phase != "at_target":
@@ -821,9 +998,26 @@ class xArmManipulator:
                 f"hold {context.hold_time_s:g} s at {context.station.name} before release gripper",
                 lambda: time.sleep(context.hold_time_s),
             )
+        steps, dwell = self._validate_release_profile(
+            context.release_steps if release_steps is None else release_steps,
+            context.release_step_dwell_s if release_step_dwell_s is None else release_step_dwell_s)
         bottom = self._compose_pose(context.expected_pose, attachment.tcp_to_object)
-        self._step("release gripper", lambda: self._set_gripper(
-            opened=True, labware=attachment.item, grasp=attachment.grasp))
+        if steps == 1:
+            self._step("release gripper", lambda: self._set_gripper(
+                opened=True, labware=attachment.item, grasp=attachment.grasp))
+        else:
+            # Open gradually from the grasp gap to the release gap.
+            start = self._gripper_gap(attachment.item, opened=False, grasp=attachment.grasp)
+            end = self._gripper_gap(attachment.item, opened=True, grasp=attachment.grasp)
+            for index in range(1, steps + 1):
+                gap = start + (end - start) * index / steps
+                self._step(f"release gripper step {index}/{steps} (gap {gap:.2f} mm)",
+                           lambda gap=gap: self._set_gripper(
+                               opened=True, labware=attachment.item, grasp=attachment.grasp,
+                               gap_mm=gap))
+                if index < steps and dwell > 0:
+                    self._step(f"dwell {dwell:g} s after release step {index}/{steps}",
+                               lambda: time.sleep(dwell))
         self._record_placement(attachment.item, context.station, context.address, bottom)
         context.phase = "released"
         return context
@@ -832,6 +1026,9 @@ class xArmManipulator:
         context = self._station_context
         if context is None:
             raise RuntimeError("retreat requires an active station operation")
+        if context.phase == "engaged":
+            raise RuntimeError(f"{context.operation} at {context.station.name} is in a compliant "
+                               f"hold; call {context.station.name}.finish_engage() first")
         if verify_pose:
             self._verify_station_context_pose(context)
         for waypoint in context.retreat_waypoints:
@@ -844,10 +1041,16 @@ class xArmManipulator:
         return context
 
     @_stop_on_error
-    def release(self):
-        """Release labware at the endpoint saved by the active station operation."""
+    def release(self, *, release_steps=None, release_step_dwell_s=None):
+        """Release labware at the endpoint saved by the active station operation.
+
+        release_steps and release_step_dwell_s override the station operation's
+        release profile: open in that many equal jaw-gap steps, pausing between them.
+        """
         def operation():
-            context = self._release_station_context(verify_pose=True)
+            context = self._release_station_context(
+                verify_pose=True, release_steps=release_steps,
+                release_step_dwell_s=release_step_dwell_s)
             return {"station": context.station.name,
                     "labware_id": context.item.name if context.item is not None else None,
                     "phase": context.phase, "can_release": False, "can_retreat": True}
@@ -1037,7 +1240,9 @@ class xArmManipulator:
                 "station_phase": context.phase if context is not None else None,
                 "can_release": bool(context and context.release_allowed
                                     and context.phase == "at_target"),
-                "can_retreat": context is not None,
+                "can_retreat": context is not None and context.phase != "engaged",
+                "compliant": self._compliant,
+                "hold_errors_cleared": list(self.hold_errors_cleared),
                 "commands_stopped": self._command_error is not None,
                 "command_error": self._command_error}
 

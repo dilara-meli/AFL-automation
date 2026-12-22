@@ -26,6 +26,8 @@ dependencies = [
   "Flask_JWT_Extended>=4.0",
   "Werkzeug",
   "Requests",
+  # TiledProxyDriver imports httpx directly; tiled>=0.2.25 switched to httpx2.
+  "httpx",
   "zeroconf",
   "waitress",
   "caproto", 
@@ -101,6 +103,7 @@ docs = [
 ]
 win32 = ["pywin32"]
 vision = ["opencv-python"]
+vision-agent = ["opencv-python", "pydantic-ai-slim[anthropic]"]
 
 # You can add more extras as needed for other hardware modules.
 [tool.hatch.build]

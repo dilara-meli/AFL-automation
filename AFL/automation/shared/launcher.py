@@ -104,7 +104,10 @@ def _reconstitute_objects(obj_dict,data=None):
             else:
                 return obj_dict
         if '_classname' not in obj_dict.keys():
-                return obj_dict
+                # Plain dicts may map names to objects, e.g. cameras={'usb': {'_classname': ...}}.
+                if not any(isinstance(v,(dict,list)) for v in obj_dict.values()):
+                        return obj_dict
+                return {k: _reconstitute_objects(v,data=data) for k,v in obj_dict.items()}
         # Reconstruction consumes _classname/_args below. Work on a copy so a
         # debounced PersistentConfig write cannot save a stripped driver
         # configuration and make the next launch receive a plain dict.

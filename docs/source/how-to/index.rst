@@ -12,9 +12,7 @@ How-to guides are problem-oriented instructions that help users accomplish speci
    my-first-server
    static-directories
    run-tests
-   amcrest-camera
-   usb-webcam
-   multiple-cameras
+   experiment-telecast
    xarm-gripper
    xarm-ot2-clearance
    
