@@ -458,6 +458,7 @@ def _owner_publishing(capture, stop):
 
 
 def test_usb_read_frame_uses_frames_shared_by_an_open_stream(backend):
+    pytest.importorskip("cv2")  # Shared frames are written and read with real OpenCV.
     owner = USBCamera(camera_index=0).open_stream()  # e.g. a telecast recording
     stop = threading.Event()
     worker = threading.Thread(target=_owner_publishing, args=(owner, stop))
@@ -515,6 +516,7 @@ def test_usb_stream_urls_are_not_locked(backend):
 
 
 def test_usb_frames_are_shared_with_another_process(backend, tmp_path):
+    pytest.importorskip("cv2")  # The child process publishes frames with real OpenCV.
     import subprocess
     import sys
 

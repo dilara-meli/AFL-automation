@@ -13,6 +13,19 @@ from AFL.automation.prepare.OT2HTTPDriver import OT2HTTPDriver
 from AFL.automation.APIServer.Driver import Driver
 
 
+def _validate_opentrons_params(model_name, params):
+    """Check a command payload against the Opentrons schema when opentrons is installed.
+
+    opentrons is an optional extra, so CI (core deps only) runs the behavioural
+    assertions and skips just this schema check.
+    """
+    try:
+        from opentrons.protocol_engine import commands
+    except ImportError:
+        return
+    getattr(commands, model_name).model_validate(params)
+
+
 class DummyConfig(dict):
     def _update_history(self):
         return None
@@ -147,20 +160,16 @@ def _configured_driver():
 
 
 def test_mix_uses_native_in_place_commands_with_valid_payloads_and_one_tip():
-    from opentrons.protocol_engine.commands.aspirate import AspirateParams
-    from opentrons.protocol_engine.commands.aspirate_in_place import AspirateInPlaceParams
-    from opentrons.protocol_engine.commands.dispense_in_place import DispenseInPlaceParams
-
     driver = _configured_driver()
     result = driver.mix(300, "3A1", repetitions=3, drop_tip=True, z_offset=1.5)
     commands = driver.executed_commands
     fluid = [(command, params) for command, params in commands
              if command in {"aspirate", "aspirateInPlace", "dispenseInPlace"}]
     assert [command for command, _ in fluid] == ["aspirate", "dispenseInPlace"] + ["aspirateInPlace", "dispenseInPlace"] * 2
-    models = {"aspirate": AspirateParams, "aspirateInPlace": AspirateInPlaceParams,
-              "dispenseInPlace": DispenseInPlaceParams}
+    models = {"aspirate": "AspirateParams", "aspirateInPlace": "AspirateInPlaceParams",
+              "dispenseInPlace": "DispenseInPlaceParams"}
     for command, params in fluid:
-        models[command].model_validate(params)
+        _validate_opentrons_params(models[command], params)
         assert params["volume"] == 300
         assert params["flowRate"] == (150 if command.startswith("aspirate") else 300)
         if command == "dispenseInPlace":
@@ -2247,11 +2256,9 @@ def test_transfer_rejects_invalid_offsets_before_motion(bad):
 
 
 def _validated_moves(driver):
-    from opentrons.protocol_engine.commands.move_to_well import MoveToWellParams
-
     moves = [params for command, params in driver.executed_commands if command == "moveToWell"]
     for params in moves:
-        MoveToWellParams.model_validate(params)
+        _validate_opentrons_params("MoveToWellParams", params)
     return moves
 
 
