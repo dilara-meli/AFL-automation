@@ -88,6 +88,19 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
     defaults["occupied_sample_locations"] = []  # Sample destinations already populated on deck
     defaults["prep_targets"] = []  # Persistent storage for prep target well locations
     defaults["tip_rack_offset"] = {"x": 0, "y": 0, "z": 0}  # Default offset for tip pickup/return at tiprack wells
+    defaults["source_offset"] = {"x": 0, "y": 0, "z": 0}  # Default transfer offset at source wells
+    defaults["dest_offset"] = {"x": 0, "y": 0, "z": 0}  # Default transfer offset at destination wells
+    # Straight-line speed (mm/s) for moves inside a well during transfer, mix and
+    # tip pre-wetting: entering to the aspirate/dispense/mix height and retreating
+    # to the well top. None keeps the robot's default motion.
+    defaults["well_move_speed"] = None
+    # Tip jitter (transfer/mix jitter_tip=True): straight-line moves of this many mm
+    # along +x, -x, +y and -y, each returning to the centre, at jitter_speed mm/s
+    # (60 mm/s is the Opentrons touch_tip default; None = robot default speed).
+    defaults["jitter_distance_mm"] = 1.0
+    defaults["jitter_speed"] = 60.0
+    # Where mix() jitters the tip: "top" of the well or its "center" (see mix).
+    defaults["mix_jitter_position"] = "top"
     defaults["enable_deck_stream"] = True
     defaults["deck_stream_video_fps"] = 1
     defaults["ot2_command_timeout_seconds"] = OT2_COMMAND_TIMEOUT_SECONDS
@@ -1821,16 +1834,18 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
 
             # Store the module information directly in config
             self.config["loaded_modules"][slot] = (module_id, name)
+            result = response_data.get("data", {}).get("result")
+            actual_serial = result.get("serialNumber") if isinstance(result, dict) else None
             if serial_number is not None:
-                actual_serial = response_data.get("data", {}).get("result", {}).get("serialNumber")
                 if actual_serial != serial_number:
                     raise RuntimeError(
                         f"Module identity mismatch in slot {slot}: expected {serial_number}, "
                         f"received {actual_serial!r}. Start with a fresh deck registration")
                 self.config.setdefault("module_serials", {})[slot] = serial_number
 
+            serial_text = f" (serial {actual_serial})" if actual_serial else ""
             self.log_info(
-                f"Successfully loaded module '{name}' in slot {slot} with ID {module_id}"
+                f"Successfully loaded module '{name}' in slot {slot} with ID {module_id}{serial_text}"
             )
             self.config._update_history()
             return module_id
@@ -2136,12 +2151,19 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 "aspirate_rate": info.get("default_aspirate_flow_rate", 150),
                 "dispense_rate": info.get("default_dispense_flow_rate", 300)}
 
-    def _prewet_tip(self, pipette_id, parameters):
-        """Wet a fresh attached tip with in-place water cycles, leaving it empty."""
+    def _prewet_tip(self, pipette_id, parameters, well_move_speed=None):
+        """Wet a fresh attached tip with in-place water cycles, leaving it empty.
+
+        With a well_move_speed (mm/s), the tip enters the water well and retreats
+        to its top in straight lines at that speed.
+        """
         well = parameters["well"]
+        well_location = {"origin": "bottom", "offset": {"x": 0, "y": 0, "z": 0}}
         self.log_info(
             f"Pre-wetting {parameters['pipette_mount']} tip at {parameters['location']}: "
             f"{parameters['repetitions']} x {parameters['volume_ul']:g}uL")
+        if well_move_speed is not None:
+            self._enter_well(pipette_id, well, well_location, well_move_speed, prepare_to_aspirate=True)
         for cycle in range(parameters["repetitions"]):
             command = "aspirateInPlace"
             params = {"pipetteId": pipette_id, "volume": parameters["volume_ul"],
@@ -2149,16 +2171,20 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             if cycle == 0:
                 command = "aspirate"
                 params.update(labwareId=well["labwareId"], wellName=well["wellName"],
-                              wellLocation={"origin": "bottom", "offset": {"x": 0, "y": 0, "z": 0}})
+                              wellLocation=copy.deepcopy(well_location))
             self._execute_atomic_command(command, params, check_run_status=False)
             self._execute_atomic_command(
                 "dispenseInPlace", {"pipetteId": pipette_id, "volume": parameters["volume_ul"],
                                     "flowRate": parameters["dispense_rate"], "pushOut": 0},
                 check_run_status=False)
+        if well_move_speed is not None:
+            self._move_in_well(pipette_id, well, self._top_location(well_location), well_move_speed)
 
     @Driver.queued()
     def mix(self, volume, location, repetitions=1, *, aspirate_rate=None,
-            dispense_rate=None, drop_tip=False, tip_rack_offset=None, z_offset=0.0):
+            dispense_rate=None, drop_tip=False, tip_rack_offset=None, z_offset=0.0,
+            well_move_speed=None, jitter_tip=False, jitter_distance=None, jitter_speed=None,
+            jitter_position=None):
         """Mix at one well without lifting between aspirate/dispense cycles.
 
         The first aspiration positions and prepares the pipette. Subsequent
@@ -2168,6 +2194,20 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
         default; set drop_tip=True to discard it after all cycles succeed.
         With discard_tips configured, every mix uses a fresh tip and discards
         it. tip_prewet adds water cycles before the tip enters the mixing well.
+        well_move_speed (mm/s; default: the well_move_speed config) makes the
+        tip prime at the well top, descend to the mixing height and retreat to
+        the well top in straight lines at that speed. jitter_tip=True then moves
+        the tip, at the well top above the mixing point, by jitter_distance mm
+        (default: jitter_distance_mm config) along +x, -x, +y and -y, returning
+        to the centre each time, at jitter_speed mm/s (default: jitter_speed
+        config), like touch_tip but without touching the well wall.
+        jitter_position (default: mix_jitter_position config, "top") selects
+        where. "top" is the default because the mixing height may be in a narrow
+        (e.g. conical) part of the well.
+        jitter_position="center" jitters at the middle of the well instead, closer
+        to the liquid, then retreats to the well top (at well_move_speed when set).
+        Use it only for straight-walled wells filled below their middle: the
+        jitter distance is checked against the well's top width.
         """
         def positive_number(value, name):
             try:
@@ -2193,6 +2233,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             raise ValueError("Mix z_offset must be finite and nonnegative") from exc
         if not np.isfinite(z_offset) or z_offset < 0:
             raise ValueError("Mix z_offset must be finite and nonnegative")
+        well_move_speed = self._well_move_speed(well_move_speed)
         self._ensure_run_exists()
         pipette = self.get_pipette(volume)
         mount = pipette["mount"]
@@ -2212,6 +2253,11 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
         if len(wells) != 1:
             raise ValueError("Mix location must resolve to exactly one well")
         well = wells[0]
+        jitter = self._jitter_settings(jitter_tip, jitter_distance, jitter_speed, well)
+        if jitter_position is None:
+            jitter_position = self.config.get("mix_jitter_position", "top")
+        if jitter_position not in ("top", "center"):
+            raise ValueError('jitter_position must be "top" or "center"')
         offset = self._resolve_tip_rack_offset(tip_rack_offset, mount=mount)
         prewet = self._tip_prewet_parameters(mount)
         if self.has_tip:
@@ -2232,8 +2278,9 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             self.has_tip = True
             self.last_pipette = mount
         if prewet is not None:
-            self._prewet_tip(pipette_id, prewet)
+            self._prewet_tip(pipette_id, prewet, well_move_speed)
 
+        mix_location = {"origin": "bottom", "offset": {"x": 0, "y": 0, "z": z_offset}}
         result = {
             "success": False, "status": "mixing", "location": location,
             "volume": volume, "repetitions": repetitions, "completed_cycles": 0,
@@ -2241,11 +2288,17 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             "well": {"labware_id": well["labwareId"], "well_name": well["wellName"]},
             "z_offset": z_offset, "aspirate_rate": rates["aspirate"],
             "dispense_rate": rates["dispense"], "tip_dropped": False,
-            "tip_prewet": prewet,
+            "tip_prewet": prewet, "well_move_speed": well_move_speed,
+            "jitter_tip": jitter_tip,
+            "jitter_distance": jitter[0] if jitter else None,
+            "jitter_speed": jitter[1] if jitter else None,
+            "jitter_position": jitter_position if jitter else None,
         }
         self.log_info(f"Mixing {volume}uL {repetitions} times in place at {location}")
         if self.data is not None:
             self.data["mix_result"] = dict(result)
+        if well_move_speed is not None:
+            self._enter_well(pipette_id, well, mix_location, well_move_speed, prepare_to_aspirate=True)
         for cycle in range(repetitions):
             aspirate_params = {"pipetteId": pipette_id, "volume": volume,
                                "flowRate": rates["aspirate"]}
@@ -2255,7 +2308,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 command = "aspirate"
                 aspirate_params.update(
                     labwareId=well["labwareId"], wellName=well["wellName"],
-                    wellLocation={"origin": "bottom", "offset": {"x": 0, "y": 0, "z": z_offset}})
+                    wellLocation=copy.deepcopy(mix_location))
             try:
                 self._execute_atomic_command(command, aspirate_params, check_run_status=False)
                 self._execute_atomic_command(
@@ -2267,6 +2320,20 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             result["completed_cycles"] = cycle + 1
             if self.data is not None:
                 self.data["mix_result"] = dict(result)
+        top_location = self._top_location(mix_location)
+        if jitter is not None and jitter_position == "center":
+            # Rise straight to the middle of the well, jitter there, then leave through the top.
+            center_location = {"origin": "center", "offset": {**top_location["offset"], "z": 0}}
+            if well_move_speed is not None:
+                self._move_in_well(pipette_id, well, center_location, well_move_speed)
+            self._jitter_tip_in_well(pipette_id, well, center_location, *jitter)
+            if well_move_speed is not None:
+                self._move_in_well(pipette_id, well, top_location, well_move_speed)
+        else:
+            if well_move_speed is not None:
+                self._move_in_well(pipette_id, well, top_location, well_move_speed)
+            if jitter is not None:
+                self._jitter_tip_in_well(pipette_id, well, top_location, *jitter)
         if drop_tip:
             self._drop_tip_to_trash(pipette_id, require_trash_move=True)
             result["tip_dropped"] = True
@@ -2298,12 +2365,18 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
         to_center=False,
         to_top_z_offset=0,
         source_z_offset=0,
+        source_offset=None,
+        dest_offset=None,
         tip_rack_offset=None,
         return_tip_z_offset=None,
         fast_mixing=False,
         touch_tip=False,
         tip_location=None,
         tip_locations=None,
+        well_move_speed=None,
+        jitter_tip=False,
+        jitter_distance=None,
+        jitter_speed=None,
         **kwargs,
     ):
         """Transfer liquid between two deck locations.
@@ -2359,6 +2432,20 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             Additional z-offset applied when dispensing to the top.
         source_z_offset : float, default=0
             Additional z-offset applied when aspirating from the source.
+        source_offset : dict, optional
+            Offset mapping with ``x``, ``y``, and ``z`` keys for the source
+            well, or a per-mount mapping of such offsets. ``x`` and ``y``
+            shift every move in the source well (mixing, aspirate, air gap);
+            ``z`` is added to the aspirate height on top of
+            ``source_z_offset``. If omitted, the ``source_offset`` config
+            value is used.
+        dest_offset : dict, optional
+            Offset mapping with ``x``, ``y``, and ``z`` keys for the
+            destination well, or a per-mount mapping of such offsets. ``x``
+            and ``y`` shift every move in the destination well (dispense,
+            blow-out, mixing); ``z`` is added to the dispense and blow-out
+            height on top of ``to_top_z_offset``. If omitted, the
+            ``dest_offset`` config value is used.
         tip_rack_offset : dict, optional
             Offset mapping with ``x``, ``y``, and ``z`` keys used for tip pickup
             and tip return.
@@ -2375,6 +2462,28 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             Candidate explicit tip locations.  When a transfer plan uses more
             than one pipette mount, the matching candidate is used for each
             mount.
+        well_move_speed : float, optional
+            Straight-line speed in mm/s for moves inside the source and
+            destination wells. If omitted, the ``well_move_speed`` config value
+            is used; if that is None, the robot's default motion is kept. When
+            set, the tip arcs to the source well top, primes the plunger there,
+            descends to the mix/aspirate height and retreats to the top at this
+            speed; at the destination it descends from the top to the dispense
+            height, moves to the mix-after height and back for blow-out, and
+            retreats to the top at this speed.
+        jitter_tip : bool, default=False
+            If ``True``, after dispensing (and any mix-after and blow-out) move
+            the tip, at the dispense position, by ``jitter_distance`` along
+            +x, -x, +y and -y, returning to the dispense position each time,
+            before it leaves the destination well. Like ``touch_tip``, but the
+            tip never touches the well wall. Done after every sub-transfer.
+        jitter_distance : float, optional
+            Jitter distance in mm; defaults to the ``jitter_distance_mm``
+            config (1 mm). Must be smaller than half the destination well
+            width.
+        jitter_speed : float, optional
+            Jitter speed in mm/s; defaults to the ``jitter_speed`` config
+            (60 mm/s, the Opentrons touch_tip default).
         **kwargs
             Additional compatibility aliases such as ``blowout`` and
             ``touchTip``.
@@ -2403,6 +2512,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
         ...     return_tip=True,
         ...     tip_rack_offset={"x": 0, "y": 0, "z": -1},
         ... )
+        >>> driver.transfer("2A1", "3A1", 150, dest_offset={"x": 0.5, "y": -0.3, "z": -2})
         """
         discard_tips = self._discard_tips_after_use()
         fresh_tip_at_start = discard_tips or self.config.get("tip_prewet") is not None
@@ -2415,6 +2525,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 raise ValueError("tip_prewet requires fresh tips without stock-tip reuse")
         if drop_tip and return_tip:
             raise ValueError("Only one of drop_tip and return_tip can be True")
+        well_move_speed = self._well_move_speed(well_move_speed)
 
         if "blowout" in kwargs and not blow_out:
             blow_out = bool(kwargs["blowout"])
@@ -2477,6 +2588,13 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             resolved_tip_rack_offset = dict(self.config.get("tip_rack_offset", {"x": 0, "y": 0, "z": 0}))
         else:
             resolved_tip_rack_offset = dict(tip_rack_offset)
+        well_offsets_by_mount = {
+            step["pipette"]["mount"]: {
+                "source": self._resolve_well_offset(source_offset, "source_offset", step["pipette"]["mount"]),
+                "dest": self._resolve_well_offset(dest_offset, "dest_offset", step["pipette"]["mount"]),
+            }
+            for step in transfer_plan
+        }
         requested_tips_by_mount = {}
         raw_tip_locations = tip_locations if tip_locations is not None else tip_location
         if raw_tip_locations is not None:
@@ -2561,6 +2679,8 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
         if len(dest_wells) > 1:
             raise ValueError("Transfer only accepts one dest well at a time!")
         dest_well = dest_wells[0]
+        jitter = self._jitter_settings(jitter_tip, jitter_distance, jitter_speed, dest_well)
+        initial_offsets = well_offsets_by_mount[pipette_mount]
 
         source_position = "bottom"
         dest_position = "bottom"
@@ -2609,12 +2729,16 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 "labware_id": source_well["labwareId"],
                 "well_name": source_well["wellName"],
                 "position": source_position,
+                "offset": {**initial_offsets["source"],
+                           "z": source_z_offset + initial_offsets["source"]["z"]},
             },
             "dest_well": {
                 "labware_id": dest_well["labwareId"],
                 "well_name": dest_well["wellName"],
                 "position": dest_position,
-                "offset": {"x": 0, "y": 0, "z": to_top_z_offset if dest_position == "top" else 0},
+                "offset": {**initial_offsets["dest"],
+                           "z": (to_top_z_offset if dest_position == "top" else 0)
+                           + initial_offsets["dest"]["z"]},
             },
             "options": {
                 "mix_before": list(mix_before) if mix_before is not None else None,
@@ -2635,9 +2759,16 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 "to_top": to_top,
                 "to_center": to_center,
                 "to_top_z_offset": to_top_z_offset,
+                "source_z_offset": source_z_offset,
+                "source_offset": {mount: offsets["source"] for mount, offsets in well_offsets_by_mount.items()},
+                "dest_offset": {mount: offsets["dest"] for mount, offsets in well_offsets_by_mount.items()},
                 "tip_rack_offset": dict(resolved_tip_rack_offset),
                 "fast_mixing": fast_mixing,
                 "touch_tip": touch_tip,
+                "well_move_speed": well_move_speed,
+                "jitter_tip": jitter_tip,
+                "jitter_distance": jitter[0] if jitter else None,
+                "jitter_speed": jitter[1] if jitter else None,
                 "tip_location": tip_location,
                 "tip_locations": tip_locations,
             },
@@ -2668,6 +2799,11 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             else:
                 resolved_tip_rack_offset = dict(tip_rack_offset)
             requested_tip = requested_tips_by_mount.get(pipette_mount)
+            src_offset = well_offsets_by_mount[pipette_mount]["source"]
+            dst_offset = well_offsets_by_mount[pipette_mount]["dest"]
+            # x/y shift every move in a well; z only the liquid-handling height.
+            src_xy = {"x": src_offset["x"], "y": src_offset["y"], "z": 0}
+            dst_xy = {"x": dst_offset["x"], "y": dst_offset["y"], "z": 0}
             if sub_volume <= 0:
                 self.log_warning(
                     f"Skipping nonpositive sub-transfer volume {sub_volume}uL from {source} to {dest}"
@@ -2770,7 +2906,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                     self.last_pipette = pipette_mount
                 prewet = prewet_by_mount[pipette_mount]
                 if prewet is not None:
-                    self._prewet_tip(pipette_id, prewet)
+                    self._prewet_tip(pipette_id, prewet, well_move_speed)
             
             # 1a. If destination is on a heater-shaker, stop the shaking and latch the latch pre-flight
             was_shaking = False
@@ -2792,6 +2928,21 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                     was_shaking = True
                     self.stop_shake()
                     
+            mix_before_location = {"origin": source_position, "offset": dict(src_xy)}
+            aspirate_location = {
+                "origin": source_position,
+                "offset": {**src_xy, "z": source_z_offset + src_offset["z"]},
+            }
+            if well_move_speed is not None:
+                # Prime the plunger above the liquid, then enter the source well slowly.
+                self._enter_well(
+                    pipette_id,
+                    source_well,
+                    mix_before_location if mix_before is not None else aspirate_location,
+                    well_move_speed,
+                    prepare_to_aspirate=True,
+                )
+
             # 2. Mix before if specified
             if mix_before is not None:
                 n_mixes, mix_volume = mix_before
@@ -2815,7 +2966,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                             "wellName": source_well["wellName"],
                             "wellLocation": {
                                 "origin": source_position,
-                                "offset": {"x": 0, "y": 0, "z": 0},
+                                "offset": dict(src_xy),
                             },
                             "flowRate": self.pipette_info[pipette_mount]['aspirate_flow_rate'],
                         },
@@ -2831,7 +2982,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                             "wellName": source_well["wellName"],
                             "wellLocation": {
                                 "origin": source_position,
-                                "offset": {"x": 0, "y": 0, "z": 0},
+                                "offset": dict(src_xy),
                             },
                             "flowRate": self.pipette_info[pipette_mount]['dispense_flow_rate'],
                         },
@@ -2847,6 +2998,8 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                         self.set_dispense_rate(dispense_rate, pipette_mount)
 
             # 3. Aspirate
+            if well_move_speed is not None and mix_before is not None:
+                self._move_in_well(pipette_id, source_well, aspirate_location, well_move_speed)
             self._execute_atomic_command(
                 "aspirate",
                 {
@@ -2854,10 +3007,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                     "volume": sub_volume,
                     "labwareId": source_well["labwareId"],
                     "wellName": source_well["wellName"],
-                    "wellLocation": {
-                        "origin": source_position,
-                        "offset": {"x": 0, "y": 0, "z": source_z_offset},
-                    },
+                    "wellLocation": copy.deepcopy(aspirate_location),
                     "flowRate": self.pipette_info[pipette_mount]['aspirate_flow_rate'],
                 },
                 check_run_status=False,
@@ -2869,19 +3019,18 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 # self._execute_atomic_command("delay", {"seconds": aspirate_equilibration_delay})
 
             # 5. Move tip above liquid and post-aspirate delay (tip above liquid)
-            self._execute_atomic_command(
-                "moveToWell",
-                {
-                    "pipetteId": pipette_id,
-                    "labwareId": source_well["labwareId"],
-                    "wellName": source_well["wellName"],
-                    "wellLocation": {
-                        "origin": "top",
-                        "offset": {"x": 0, "y": 0, "z": 0},
-                    },
+            retreat_params = {
+                "pipetteId": pipette_id,
+                "labwareId": source_well["labwareId"],
+                "wellName": source_well["wellName"],
+                "wellLocation": {
+                    "origin": "top",
+                    "offset": dict(src_xy),
                 },
-                check_run_status=False,
-            )
+            }
+            if well_move_speed is not None:
+                retreat_params.update(forceDirect=True, speed=well_move_speed)
+            self._execute_atomic_command("moveToWell", retreat_params, check_run_status=False)
             if post_aspirate_delay > 0:
                 time.sleep(post_aspirate_delay)
                 # self._execute_atomic_command("delay", {"seconds": post_aspirate_delay})
@@ -2898,7 +3047,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                         "wellName": source_well["wellName"],
                         "wellLocation": {
                             "origin": "top",
-                            "offset": {"x": 0, "y": 0, "z": 0},
+                            "offset": dict(src_xy),
                         },
                         "flowRate": self.pipette_info[pipette_mount]['aspirate_flow_rate'],
                     },
@@ -2907,14 +3056,17 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
 
             # 7. Dispense
             offset = {
-                "x": 0,
-                "y": 0,
+                **dst_xy,
                 "z": (
                     to_top_z_offset
                     if dest_position == "top" and to_top_z_offset != 0
                     else 0
-                ),
+                ) + dst_offset["z"],
             }
+            dispense_location = {"origin": dest_position, "offset": offset}
+            if well_move_speed is not None:
+                # The tip holds liquid: never prime here, only descend slowly.
+                self._enter_well(pipette_id, dest_well, dispense_location, well_move_speed)
 
             self._execute_atomic_command(
                 "dispense",
@@ -2924,7 +3076,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                     + air_gap,  # Include air gap in dispense volume
                     "labwareId": dest_well["labwareId"],
                     "wellName": dest_well["wellName"],
-                    "wellLocation": {"origin": dest_position, "offset": offset},
+                    "wellLocation": copy.deepcopy(dispense_location),
                     "flowRate": self.pipette_info[pipette_mount]['dispense_flow_rate'],
                 },
                 check_run_status=False,
@@ -2950,8 +3102,11 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 # Mix after transfer should be performed from the bottom of the destination well
                 mix_well_location = {
                     "origin": "bottom",
-                    "offset": {"x": 0, "y": 0, "z": 0},
+                    "offset": dict(dst_xy),
                 }
+                if well_move_speed is not None:
+                    # A plain dispense leaves the OT-2 plunger ready, so no priming rise here.
+                    self._move_in_well(pipette_id, dest_well, mix_well_location, well_move_speed)
 
                 # Mix after transfer - implement by executing multiple aspirate/dispense
                 for _ in range(n_mixes):
@@ -2994,19 +3149,32 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 flow_rate = self.pipette_info.get(pipette_mount, {}).get(
                     "dispense_flow_rate", 300
                 )
+                if well_move_speed is not None and mix_after is not None and is_last_subtransfer:
+                    self._move_in_well(pipette_id, dest_well, dispense_location, well_move_speed)
                 self._execute_atomic_command(
                     "blowout",
                     {
                         "pipetteId": pipette_id,
                         "labwareId": dest_well["labwareId"],
                         "wellName": dest_well["wellName"],
-                        "wellLocation": {"origin": dest_position, "offset": offset},
+                        "wellLocation": copy.deepcopy(dispense_location),
                         "flowRate": flow_rate,
                     },
                     check_run_status=False,
                 )
 
-            # 10b. Optionally touch the tip to destination well edge.
+            # 10a. Optionally jitter the tip about the dispense position.
+            # The first jitter step returns the tip there after a mix-after.
+            if jitter is not None:
+                self._jitter_tip_in_well(pipette_id, dest_well, dispense_location, *jitter)
+
+            # 10b. Retreat slowly to the destination well top.
+            if well_move_speed is not None:
+                self._move_in_well(
+                    pipette_id, dest_well, self._top_location(dispense_location), well_move_speed
+                )
+
+            # 10c. Optionally touch the tip to destination well edge.
             if touch_tip:
                 self._touch_tip_well(pipette_id=pipette_id, well=dest_well)
 
@@ -3225,6 +3393,49 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
         resolved.setdefault("x", 0)
         resolved.setdefault("y", 0)
         resolved.setdefault("z", 0)
+        return resolved
+
+    def _resolve_well_offset(self, offset=None, config_key="dest_offset", mount=None):
+        """Resolve a transfer well offset like :meth:`_resolve_tip_rack_offset`.
+
+        Parameters
+        ----------
+        offset : dict, optional
+            Explicit offset override with ``x``, ``y``, and ``z`` keys, or a
+            per-mount mapping of such offsets.
+        config_key : str
+            Config key holding the default offset (``"source_offset"`` or
+            ``"dest_offset"``).
+        mount : str, optional
+            Pipette mount used when the offsets are stored per mount.
+
+        Returns
+        -------
+        dict
+            Offset mapping with finite float ``x``, ``y``, and ``z`` values.
+        """
+        if offset is None:
+            offset = self.config.get(config_key, {"x": 0, "y": 0, "z": 0})
+        if offset is None:
+            offset = {}
+        if not isinstance(offset, dict):
+            raise ValueError(f"{config_key} must be a mapping with x, y and z keys, got {offset!r}")
+        if mount is not None and not ({"x", "y", "z"} & set(offset)) and mount in offset:
+            offset = offset[mount]
+            if not isinstance(offset, dict):
+                raise ValueError(f"{config_key} for mount {mount} must be a mapping, got {offset!r}")
+        unknown = set(offset) - {"x", "y", "z"}
+        if unknown:
+            raise ValueError(f"{config_key} has unsupported keys {sorted(unknown)}; use x, y and z")
+        resolved = {}
+        for axis in ("x", "y", "z"):
+            value = offset.get(axis, 0)
+            if isinstance(value, bool):
+                raise ValueError(f"{config_key} {axis} must be a number, got {value!r}")
+            value = float(value)
+            if not isfinite(value):
+                raise ValueError(f"{config_key} {axis} must be finite, got {value!r}")
+            resolved[axis] = value
         return resolved
 
     def _resolve_tip_location(self, mount, tip_location):
@@ -3579,6 +3790,214 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                 check_run_status=False,
             )
 
+    @staticmethod
+    def _validate_speed(value, name="speed"):
+        """Return value as a finite positive float (mm/s), or None."""
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must be a finite positive number of mm/s or None")
+        try:
+            converted = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a finite positive number of mm/s or None") from exc
+        if not np.isfinite(converted) or converted <= 0:
+            raise ValueError(f"{name} must be a finite positive number of mm/s or None")
+        return converted
+
+    def _well_move_speed(self, speed=None):
+        """In-well move speed: the per-call value, else the well_move_speed config; None = robot default."""
+        if speed is not None:
+            return self._validate_speed(speed, "well_move_speed")
+        return self._validate_speed(self.config.get("well_move_speed"), "well_move_speed config")
+
+    @staticmethod
+    def _top_location(well_location):
+        """Well top above the x/y of well_location."""
+        offset = well_location.get("offset") or {}
+        return {"origin": "top", "offset": {"x": offset.get("x", 0), "y": offset.get("y", 0), "z": 0}}
+
+    def _move_in_well(self, pipette_id, well, well_location, speed):
+        """Straight-line moveToWell inside one well at speed mm/s (None = robot default)."""
+        params = {
+            "pipetteId": pipette_id,
+            "labwareId": well["labwareId"],
+            "wellName": well["wellName"],
+            "wellLocation": copy.deepcopy(well_location),
+            "forceDirect": True,
+        }
+        if speed is not None:
+            params["speed"] = speed
+        self._execute_atomic_command("moveToWell", params, check_run_status=False)
+
+    # Jitter steps in units of the jitter distance: start at the centre, then
+    # +x, -x, +y and -y, returning to the centre after each.
+    JITTER_PATTERN = ((0, 0), (1, 0), (0, 0), (-1, 0), (0, 0), (0, 1), (0, 0), (0, -1), (0, 0))
+
+    def _well_half_width(self, well):
+        """Half the well's top width (mm) from its labware definition, or None if unknown."""
+        for info in (self.config.get("loaded_labware") or {}).values():
+            try:
+                labware_id, definition = info[0], info[2]["definition"]
+            except (IndexError, KeyError, TypeError):
+                continue
+            if labware_id != well["labwareId"]:
+                continue
+            geometry = (definition.get("wells") or {}).get(well["wellName"]) or {}
+            if geometry.get("diameter"):
+                return float(geometry["diameter"]) / 2
+            if geometry.get("xDimension") and geometry.get("yDimension"):
+                return min(float(geometry["xDimension"]), float(geometry["yDimension"])) / 2
+            return None
+        return None
+
+    def _jitter_settings(self, jitter_tip, distance, speed, well):
+        """Validated (distance_mm, speed) for a tip jitter in well, or None when jitter_tip is False.
+
+        distance and speed default to the jitter_distance_mm and jitter_speed config.
+        The distance must be smaller than half the well width when the labware
+        definition gives it.
+        """
+        if not isinstance(jitter_tip, bool):
+            raise ValueError("jitter_tip must be a boolean")
+        if not jitter_tip:
+            return None
+        if distance is None:
+            distance = self.config.get("jitter_distance_mm", 1.0)
+        if isinstance(distance, bool):
+            raise ValueError("jitter_distance must be a finite positive number of mm")
+        try:
+            distance = float(distance)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("jitter_distance must be a finite positive number of mm") from exc
+        if not np.isfinite(distance) or distance <= 0:
+            raise ValueError("jitter_distance must be a finite positive number of mm")
+        speed = self._validate_speed(
+            self.config.get("jitter_speed", 60.0) if speed is None else speed, "jitter_speed"
+        )
+        half_width = self._well_half_width(well)
+        if half_width is not None and distance >= half_width:
+            raise ValueError(
+                f"jitter_distance {distance:g} mm must be smaller than half the width of well "
+                f"{well['wellName']} ({half_width:g} mm)"
+            )
+        return distance, speed
+
+    def _jitter_tip_in_well(self, pipette_id, well, well_location, distance, speed):
+        """Move the tip by distance mm along +x, -x, +y and -y about well_location, back to it each time."""
+        offset = well_location.get("offset") or {}
+        x, y, z = offset.get("x", 0), offset.get("y", 0), offset.get("z", 0)
+        self.log_info(
+            f"Jittering tip in well {well['wellName']} by {distance:g} mm at "
+            f"{speed if speed is not None else 'default'} mm/s"
+        )
+        for step_x, step_y in self.JITTER_PATTERN:
+            self._move_in_well(
+                pipette_id,
+                well,
+                {
+                    "origin": well_location["origin"],
+                    "offset": {"x": round(x + step_x * distance, 3),
+                               "y": round(y + step_y * distance, 3), "z": z},
+                },
+                speed,
+            )
+
+    def _enter_well(self, pipette_id, well, well_location, speed, *, prepare_to_aspirate=False):
+        """Travel to the well top, optionally prime the plunger there, then descend at speed.
+
+        Aspirating with an unprimed plunger makes the robot rise to the well top to
+        prime it and descend again at full speed, so a slow entry that ends in an
+        aspirate must prime first (prepare_to_aspirate=True). Never prime with
+        liquid in the tip.
+        """
+        self._execute_atomic_command(
+            "moveToWell",
+            {
+                "pipetteId": pipette_id,
+                "labwareId": well["labwareId"],
+                "wellName": well["wellName"],
+                "wellLocation": self._top_location(well_location),
+            },
+            check_run_status=False,
+        )
+        if prepare_to_aspirate:
+            self._execute_atomic_command(
+                "prepareToAspirate", {"pipetteId": pipette_id}, check_run_status=False
+            )
+        self._move_in_well(pipette_id, well, well_location, speed)
+
+    def move_to_well(self, location, origin="top", offset=None, speed=None, force_direct=False, mount=None):
+        """Move a pipette to one well, optionally in a straight line at a set speed.
+
+        Parameters
+        ----------
+        location : str
+            Deck well location such as ``"3A1"``.
+        origin : {"top", "center", "bottom"}, default="top"
+            Well reference point.
+        offset : dict, optional
+            ``x``, ``y``, ``z`` offset in mm from ``origin``; missing keys are 0.
+        speed : float, optional
+            Travel speed in mm/s. None uses the robot default.
+        force_direct : bool, default=False
+            Move in a straight line instead of arcing to a safe height. Use only
+            for moves inside the well the pipette is already at.
+        mount : str, optional
+            ``"left"`` or ``"right"``. Defaults to the mount holding the attached tip.
+
+        Returns
+        -------
+        dict
+            The mount, pipette ID and moveToWell parameters sent to the robot.
+
+        Examples
+        --------
+        >>> driver.move_to_well("3A1", origin="center", speed=10, force_direct=True)
+        """
+        if origin not in {"top", "center", "bottom"}:
+            raise ValueError("origin must be 'top', 'center' or 'bottom'")
+        if not isinstance(force_direct, bool):
+            raise ValueError("force_direct must be a boolean")
+        speed = self._validate_speed(speed)
+        offset = dict(offset or {})
+        unknown = set(offset) - {"x", "y", "z"}
+        if unknown:
+            raise ValueError(f"offset keys must be x, y and z, got {sorted(unknown)}")
+        resolved = {}
+        for axis in ("x", "y", "z"):
+            value = offset.get(axis, 0)
+            if isinstance(value, bool):
+                raise ValueError(f"offset {axis} must be a finite number")
+            try:
+                resolved[axis] = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"offset {axis} must be a finite number") from exc
+            if not np.isfinite(resolved[axis]):
+                raise ValueError(f"offset {axis} must be a finite number")
+        if mount is None:
+            if not self.has_tip or self.last_pipette is None:
+                raise ValueError("mount is required when no tip is attached")
+            mount = self.last_pipette
+        pipette_id = self._get_active_pipette_info(mount)["id"]
+        wells = self.get_wells(location)
+        if len(wells) != 1:
+            raise ValueError("location must resolve to exactly one well")
+        params = {
+            "pipetteId": pipette_id,
+            "labwareId": wells[0]["labwareId"],
+            "wellName": wells[0]["wellName"],
+            "wellLocation": {"origin": origin, "offset": resolved},
+        }
+        if force_direct:
+            params["forceDirect"] = True
+        if speed is not None:
+            params["speed"] = speed
+        self.log_info(f"Moving {mount} pipette to {location} ({origin}, offset {resolved}, "
+                      f"speed {speed or 'default'}, direct {force_direct})")
+        self._execute_atomic_command("moveToWell", copy.deepcopy(params), check_run_status=False)
+        return {"mount": str(mount).strip().lower(), "pipette_id": pipette_id, "params": params}
+
     def _move_above_tiprack(
         self,
         pipette_id,
@@ -3905,14 +4324,19 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
         self._get_active_pipette_info(pipette)["dispense_flow_rate"] = rate
 
     def set_gantry_speed(self, speed=400):
-        """Record a requested gantry speed change.
+        """Log a gantry speed request; the HTTP driver cannot apply it.
 
         Notes
         -----
-        The HTTP driver currently logs the request but does not apply it through
-        the robot server.
+        The Opentrons HTTP protocol engine has no global gantry speed; speed is
+        set per move. Use the ``well_move_speed`` config (or the
+        ``well_move_speed`` argument of ``transfer``/``mix``) for in-well moves,
+        or ``move_to_well(..., speed=...)`` for a single move.
         """
-        self.log_info(f"Setting gantry speed to {speed} mm/s")
+        self.log_warning(
+            f"Gantry speed {speed} mm/s not applied: the HTTP driver sets speed per move. "
+            "Use the well_move_speed config or move_to_well(speed=...) instead."
+        )
 
     def get_pipette(self, volume, method="min_transfers"):
         """Select the best loaded pipette for a requested volume.
@@ -4281,7 +4705,8 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             f"{f' in deck slot {slot}' if slot is not None else ''} to {temperature_c} C"
             f" (wait={wait}, hold_time={hold_time} s)"
         )
-        deadline = time.monotonic() + timeout_s
+        started = time.monotonic()
+        deadline = started + timeout_s
         self._execute_atomic_command(
             "temperatureModule/setTargetTemperature",
             params={"moduleId": module_id, "celsius": temperature_c},
@@ -4304,6 +4729,7 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
             if remaining <= 0:
                 raise TimeoutError(f"Temperature module {module_id} did not stabilize at {temperature_c} C: {data}")
             time.sleep(min(5.0, remaining))
+        reached_s = time.monotonic() - started
         if hold_time:
             time.sleep(hold_time)
             data = self.get_tempmodule_status(**status_args)
@@ -4312,6 +4738,12 @@ class OT2HTTPDriver(OT2DeckWebAppMixin, Driver):
                     or not isfinite(float(target)) or abs(float(target) - temperature_c) > 0.1
                     or abs(float(current) - temperature_c) > tolerance_c):
                 raise RuntimeError(f"Temperature module {module_id} left tolerance during dwell: {data}")
+        self.log_info(
+            f"Temperature module {module_id}"
+            f"{f' in deck slot {slot}' if slot is not None else ''} reached {temperature_c} C"
+            f" (current {data.get('currentTemp')} C) in {reached_s:.1f} s"
+            f"{f', then held {hold_time:g} s (total {time.monotonic() - started:.1f} s)' if hold_time else ''}"
+        )
         return data
 
     def deactivate_tempmodule(self, module_id=None, timeout_s=120, wait=True, serial_number=None):

@@ -101,6 +101,7 @@ docs = [
 ]
 win32 = ["pywin32"]
 vision = ["opencv-python"]
+vision-agent = ["opencv-python", "pydantic-ai-slim[anthropic]"]
 
 # You can add more extras as needed for other hardware modules.
 [tool.hatch.build]

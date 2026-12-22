@@ -81,3 +81,20 @@ def test_missing_device_defaults_do_not_fall_back_to_stock_rates():
     prewet = driver._tip_prewet_parameters("left")
     assert prewet["aspirate_rate"] == 150
     assert prewet["dispense_rate"] == 300
+
+
+def test_prewet_enters_and_leaves_water_well_at_well_move_speed():
+    driver = _wetting_driver()
+    driver.config["well_move_speed"] = 3
+
+    driver.transfer("10A1", "3A1", 50)
+
+    commands = driver.executed_commands
+    start = next(i for i, (name, params) in enumerate(commands)
+                 if name == "aspirate" and params.get("wellName") == "B3")
+    entry = [(name, params.get("wellName"), params.get("speed")) for name, params in commands[start - 3:start]]
+    assert entry == [("moveToWell", "B3", None), ("prepareToAspirate", None, None), ("moveToWell", "B3", 3.0)]
+    retreat_name, retreat = commands[start + 10]
+    assert retreat_name == "moveToWell" and retreat["wellName"] == "B3"
+    assert retreat["wellLocation"]["origin"] == "top" and retreat["forceDirect"] is True
+    assert retreat["speed"] == 3.0

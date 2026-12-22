@@ -10,6 +10,8 @@ def _set_test_afl_home(monkeypatch, tmp_path):
     afl_home = tmp_path / ".afl"
     afl_home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("AFL_HOME", str(afl_home))
+    # Camera locks and shared frames stay inside the test's temporary directory.
+    monkeypatch.setenv("AFL_CAMERA_LOCK_DIR", str(tmp_path / "camera-locks"))
     if not hasattr(werkzeug, "__version__"):
         monkeypatch.setattr(werkzeug, "__version__", "patched-for-tests", raising=False)
     return afl_home

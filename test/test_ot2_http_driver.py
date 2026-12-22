@@ -799,6 +799,25 @@ def test_load_module_reports_an_actionable_attachment_error(monkeypatch):
     assert "detected by the Opentrons hardware server" in message
 
 
+@pytest.mark.parametrize("serial", ["TDV-TEST-0001", None])
+def test_load_module_logs_the_reported_serial_number(monkeypatch, serial):
+    driver = StubOT2HTTPDriver()
+    messages = []
+    monkeypatch.setattr(driver, "log_info", messages.append)
+    result = {"moduleId": "module-3", "model": "temperatureModuleV1"}
+    if serial is not None:
+        result["serialNumber"] = serial
+    monkeypatch.setattr(
+        "AFL.automation.prepare.OT2HTTPDriver.requests.post",
+        lambda **kwargs: _FakeResponse({"data": {"status": "succeeded", "result": result}}),
+    )
+
+    assert driver.load_module("temperatureModuleV1", "3") == "module-3"
+
+    expected = "Successfully loaded module 'temperatureModuleV1' in slot 3 with ID module-3"
+    assert messages[-1] == expected + (f" (serial {serial})" if serial else "")
+
+
 def test_load_module_reuses_an_existing_matching_module_without_http_call(monkeypatch):
     driver = StubOT2HTTPDriver()
     driver.config["loaded_modules"]["4"] = ("module-4", "temperatureModuleV1")
@@ -2176,3 +2195,324 @@ def test_deck_stream_empty_window_preserves_previous_video(monkeypatch, tmp_path
 
     assert output_path.read_bytes() == b"old-video"
     assert "camera unavailable" in driver._deck_stream_state["last_error"]
+
+
+def _well_location(driver, command, labware_well=None):
+    return [params["wellLocation"] for name, params in driver.executed_commands
+            if name == command and (labware_well is None or params.get("wellName") == labware_well)]
+
+
+def test_transfer_applies_source_and_dest_xyz_offsets():
+    driver = _configured_driver()
+
+    result = driver.transfer(
+        "1A1", "1A2", 50, mix_before=(1, 20), mix_after=(1, 20), blow_out=True, air_gap=5,
+        to_top_z_offset=-1, source_z_offset=2,
+        source_offset={"x": 0.5, "y": -0.5, "z": 1}, dest_offset={"x": -0.4, "y": 0.3, "z": -2},
+    )
+
+    aspirates = _well_location(driver, "aspirate", "A1")
+    dispenses = _well_location(driver, "dispense", "A2")
+    # mix_before (bottom), main aspirate, air gap (top)
+    assert aspirates[0] == {"origin": "bottom", "offset": {"x": 0.5, "y": -0.5, "z": 0}}
+    assert aspirates[1] == {"origin": "bottom", "offset": {"x": 0.5, "y": -0.5, "z": 3.0}}
+    assert aspirates[2] == {"origin": "top", "offset": {"x": 0.5, "y": -0.5, "z": 0}}
+    assert _well_location(driver, "moveToWell", "A1")[-1] == {"origin": "top", "offset": {"x": 0.5, "y": -0.5, "z": 0}}
+    # main dispense (top), then mix_after (bottom)
+    assert dispenses[0] == {"origin": "top", "offset": {"x": -0.4, "y": 0.3, "z": -3.0}}
+    assert dispenses[1] == {"origin": "bottom", "offset": {"x": -0.4, "y": 0.3, "z": 0}}
+    assert _well_location(driver, "blowout", "A2") == [{"origin": "top", "offset": {"x": -0.4, "y": 0.3, "z": -3.0}}]
+    assert result["dest_well"]["offset"] == {"x": -0.4, "y": 0.3, "z": -3.0}
+    assert result["source_well"]["offset"] == {"x": 0.5, "y": -0.5, "z": 3.0}
+    assert result["options"]["dest_offset"] == {"left": {"x": -0.4, "y": 0.3, "z": -2.0}}
+
+
+def test_transfer_offsets_default_to_config_and_accept_per_mount_values():
+    driver = _configured_driver()
+    driver.config["dest_offset"] = {"left": {"x": 1.0, "z": -1}, "right": {"x": 9.0}}
+
+    driver.transfer("1A1", "1A2", 50)
+
+    assert _well_location(driver, "dispense", "A2") == [{"origin": "top", "offset": {"x": 1.0, "y": 0.0, "z": -1.0}}]
+    assert _well_location(driver, "aspirate", "A1") == [{"origin": "bottom", "offset": {"x": 0.0, "y": 0.0, "z": 0.0}}]
+
+
+@pytest.mark.parametrize("bad", [{"x": float("nan")}, {"q": 1}, [0, 0, 0], {"z": True}])
+def test_transfer_rejects_invalid_offsets_before_motion(bad):
+    driver = _configured_driver()
+
+    with pytest.raises(ValueError):
+        driver.transfer("1A1", "1A2", 50, dest_offset=bad)
+    assert driver.executed_commands == []
+
+
+def _validated_moves(driver):
+    from opentrons.protocol_engine.commands.move_to_well import MoveToWellParams
+
+    moves = [params for command, params in driver.executed_commands if command == "moveToWell"]
+    for params in moves:
+        MoveToWellParams.model_validate(params)
+    return moves
+
+
+def _liquid_handling(driver):
+    """Commands after tip pickup up to the move to the trash, with in-well move details."""
+    names = [command for command, _ in driver.executed_commands]
+    start = names.index("pickUpTip") + 1
+    end = names.index("moveToAddressableAreaForDropTip")
+    steps = []
+    for command, params in driver.executed_commands[start:end]:
+        if command == "moveToWell":
+            location = params["wellLocation"]
+            steps.append((command, params["wellName"], location["origin"], location["offset"]["z"],
+                          params.get("speed"), params.get("forceDirect", False)))
+        else:
+            steps.append((command,))
+    return steps
+
+
+def test_transfer_without_well_move_speed_keeps_default_motion():
+    driver = _configured_driver()
+
+    driver.transfer("1A1", "1A2", 50, mix_before=(2, 20), mix_after=(1, 20), blow_out=True)
+
+    names = [command for command, _ in driver.executed_commands]
+    assert "prepareToAspirate" not in names
+    assert all("speed" not in params and "forceDirect" not in params for params in _validated_moves(driver))
+
+
+def test_transfer_with_well_move_speed_primes_enters_and_retreats_slowly():
+    driver = _configured_driver()
+    driver.config["well_move_speed"] = 5
+
+    driver.transfer("1A1", "1A2", 50, mix_before=(2, 20), mix_after=(1, 20), blow_out=True,
+                    source_z_offset=2.0, to_top_z_offset=-3.0)
+
+    _validated_moves(driver)
+    assert _liquid_handling(driver) == [
+        ("moveToWell", "A1", "top", 0, None, False),
+        ("prepareToAspirate",),
+        ("moveToWell", "A1", "bottom", 0, 5.0, True),
+        ("aspirate",), ("dispense",), ("aspirate",), ("dispense",),
+        ("moveToWell", "A1", "bottom", 2.0, 5.0, True),
+        ("aspirate",),
+        ("moveToWell", "A1", "top", 0, 5.0, True),
+        ("moveToWell", "A2", "top", 0, None, False),
+        ("moveToWell", "A2", "top", -3.0, 5.0, True),
+        ("dispense",),
+        ("moveToWell", "A2", "bottom", 0, 5.0, True),
+        ("aspirate",), ("dispense",),
+        ("moveToWell", "A2", "top", -3.0, 5.0, True),
+        ("blowout",),
+        ("moveToWell", "A2", "top", 0, 5.0, True),
+    ]
+
+
+def test_transfer_well_move_speed_argument_overrides_config():
+    driver = _configured_driver()
+    driver.config["well_move_speed"] = 5
+
+    driver.transfer("1A1", "1A2", 50, well_move_speed=2.5)
+
+    speeds = {params.get("speed") for params in _validated_moves(driver) if params.get("forceDirect")}
+    assert speeds == {2.5}
+
+
+@pytest.mark.parametrize("bad", [0, -1, float("nan"), float("inf"), True, "fast"])
+def test_well_move_speed_rejects_invalid_values_before_motion(bad):
+    driver = _configured_driver()
+    with pytest.raises(ValueError, match="well_move_speed"):
+        driver.transfer("1A1", "1A2", 50, well_move_speed=bad)
+    with pytest.raises(ValueError, match="well_move_speed"):
+        driver.mix(50, "3A1", well_move_speed=bad)
+    driver.config["well_move_speed"] = bad
+    with pytest.raises(ValueError, match="well_move_speed config"):
+        driver.transfer("1A1", "1A2", 50)
+    assert driver.executed_commands == []
+
+
+def test_mix_with_well_move_speed_primes_then_enters_and_retreats_slowly():
+    driver = _configured_driver()
+
+    result = driver.mix(50, "3A1", repetitions=2, z_offset=1.5, well_move_speed=4)
+
+    _validated_moves(driver)
+    names = [command for command, _ in driver.executed_commands]
+    start = names.index("pickUpTip") + 1
+    steps = [(command, params.get("wellLocation"), params.get("speed"), params.get("forceDirect", False))
+             if command == "moveToWell" else (command,)
+             for command, params in driver.executed_commands[start:]]
+    assert steps == [
+        ("moveToWell", {"origin": "top", "offset": {"x": 0, "y": 0, "z": 0}}, None, False),
+        ("prepareToAspirate",),
+        ("moveToWell", {"origin": "bottom", "offset": {"x": 0, "y": 0, "z": 1.5}}, 4.0, True),
+        ("aspirate",), ("dispenseInPlace",), ("aspirateInPlace",), ("dispenseInPlace",),
+        ("moveToWell", {"origin": "top", "offset": {"x": 0, "y": 0, "z": 0}}, 4.0, True),
+    ]
+    assert result["well_move_speed"] == 4.0
+
+
+def test_move_to_well_uses_attached_tip_mount_and_sends_speed():
+    driver = _configured_driver()
+    with pytest.raises(ValueError, match="mount is required"):
+        driver.move_to_well("3A1")
+    driver.pickup_tip("1A1")
+
+    result = driver.move_to_well("3A1", origin="center", offset={"x": 0.2}, speed=10, force_direct=True)
+
+    moves = _validated_moves(driver)
+    assert moves[-1] == {
+        "pipetteId": "left-id", "labwareId": "labware_1", "wellName": "A1",
+        "wellLocation": {"origin": "center", "offset": {"x": 0.2, "y": 0.0, "z": 0.0}},
+        "forceDirect": True, "speed": 10.0,
+    }
+    assert result["mount"] == "left" and result["params"] == moves[-1]
+
+
+def test_move_to_well_defaults_to_robot_motion_with_explicit_mount():
+    driver = _configured_driver()
+
+    driver.move_to_well("3A1", mount="left")
+
+    assert _validated_moves(driver)[-1] == {
+        "pipetteId": "left-id", "labwareId": "labware_1", "wellName": "A1",
+        "wellLocation": {"origin": "top", "offset": {"x": 0.0, "y": 0.0, "z": 0.0}},
+    }
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"origin": "side"}, {"speed": 0}, {"speed": float("nan")}, {"force_direct": "yes"},
+    {"offset": {"q": 1}}, {"offset": {"x": float("inf")}}, {"offset": {"z": True}},
+])
+def test_move_to_well_rejects_invalid_requests_before_motion(kwargs):
+    driver = _configured_driver()
+    with pytest.raises(ValueError):
+        driver.move_to_well("3A1", mount="left", **kwargs)
+    assert driver.executed_commands == []
+
+
+def _jitter_moves(x=0.0, y=0.0, z=0.0, distance=1.0, origin="top"):
+    steps = ((0, 0), (1, 0), (0, 0), (-1, 0), (0, 0), (0, 1), (0, 0), (0, -1), (0, 0))
+    return [{"origin": origin, "offset": {"x": x + sx * distance, "y": y + sy * distance, "z": z}}
+            for sx, sy in steps]
+
+
+def _commands_between(driver, first, last):
+    names = [command for command, _ in driver.executed_commands]
+    start = names.index(first) + 1
+    end = start + names[start:].index(last)
+    return driver.executed_commands[start:end]
+
+
+def test_transfer_jitter_tip_moves_about_the_dispense_position_before_leaving():
+    driver = _configured_driver()
+
+    result = driver.transfer("1A1", "1A2", 50, jitter_tip=True, to_top_z_offset=-2.0,
+                             dest_offset={"x": 0.5, "y": -0.5, "z": 0})
+
+    _validated_moves(driver)
+    jitter = _commands_between(driver, "dispense", "moveToAddressableAreaForDropTip")
+    assert [command for command, _ in jitter] == ["moveToWell"] * 9
+    assert [params["wellLocation"] for _, params in jitter] == _jitter_moves(0.5, -0.5, -2.0)
+    assert all(params["wellName"] == "A2" and params["forceDirect"] is True and params["speed"] == 60.0
+               for _, params in jitter)
+    assert result["options"]["jitter_tip"] is True
+    assert result["options"]["jitter_distance"] == 1.0 and result["options"]["jitter_speed"] == 60.0
+
+
+def test_transfer_jitter_follows_blow_out_and_precedes_slow_retreat():
+    driver = _configured_driver()
+    driver.config.update(jitter_distance_mm=0.5, jitter_speed=20)
+
+    driver.transfer("1A1", "1A2", 50, mix_after=(1, 20), blow_out=True, well_move_speed=5,
+                    jitter_tip=True, jitter_speed=30)
+
+    _validated_moves(driver)
+    after_blowout = _commands_between(driver, "blowout", "moveToAddressableAreaForDropTip")
+    locations = [params["wellLocation"] for _, params in after_blowout]
+    assert locations == _jitter_moves(distance=0.5) + [{"origin": "top", "offset": {"x": 0, "y": 0, "z": 0}}]
+    assert [params["speed"] for _, params in after_blowout] == [30.0] * 9 + [5.0]
+
+
+def test_transfer_without_jitter_tip_sends_no_jitter_moves():
+    driver = _configured_driver()
+
+    result = driver.transfer("1A1", "1A2", 50)
+
+    assert _commands_between(driver, "dispense", "moveToAddressableAreaForDropTip") == []
+    assert result["options"]["jitter_tip"] is False and result["options"]["jitter_distance"] is None
+
+
+def test_mix_jitter_tip_moves_at_the_well_top_before_dropping_the_tip():
+    driver = _configured_driver()
+
+    result = driver.mix(50, "3A1", repetitions=1, z_offset=1.5, drop_tip=True,
+                        jitter_tip=True, jitter_distance=0.8, jitter_speed=10)
+
+    _validated_moves(driver)
+    jitter = _commands_between(driver, "dispenseInPlace", "moveToAddressableAreaForDropTip")
+    assert [params["wellLocation"] for _, params in jitter] == _jitter_moves(distance=0.8)
+    assert all(params["forceDirect"] is True and params["speed"] == 10.0 for _, params in jitter)
+    assert result["jitter_tip"] is True and result["jitter_distance"] == 0.8 and result["jitter_speed"] == 10.0
+
+
+def test_mix_jitter_at_the_well_center_rises_jitters_and_retreats_slowly():
+    driver = _configured_driver()
+
+    result = driver.mix(50, "3A1", repetitions=1, z_offset=1.5, well_move_speed=4,
+                        jitter_tip=True, jitter_distance=0.8, jitter_speed=10, jitter_position="center")
+
+    _validated_moves(driver)
+    after_mix = [(params["wellLocation"], params.get("speed")) for command, params in driver.executed_commands[
+        [command for command, _ in driver.executed_commands].index("dispenseInPlace") + 1:]
+        if command == "moveToWell"]
+    center = {"origin": "center", "offset": {"x": 0, "y": 0, "z": 0}}
+    assert after_mix == [(center, 4.0)] + [(move, 10.0) for move in _jitter_moves(distance=0.8, origin="center")] + [
+        ({"origin": "top", "offset": {"x": 0, "y": 0, "z": 0}}, 4.0)]
+    assert result["jitter_position"] == "center" and result["jitter_distance"] == 0.8
+
+
+def test_mix_jitter_position_defaults_to_the_config_and_is_validated_before_motion():
+    driver = _configured_driver()
+    with pytest.raises(ValueError, match="jitter_position"):
+        driver.mix(50, "3A1", jitter_tip=True, jitter_position="bottom")
+    assert driver.executed_commands == []
+
+    assert driver.mix(50, "3A1", jitter_tip=True)["jitter_position"] == "top"
+    assert driver.mix(50, "3A1")["jitter_position"] is None
+    driver.config["mix_jitter_position"] = "center"
+    assert driver.mix(50, "3A1", jitter_tip=True)["jitter_position"] == "center"
+    assert driver.mix(50, "3A1", jitter_tip=True, jitter_position="top")["jitter_position"] == "top"
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"jitter_tip": "yes"}, {"jitter_tip": True, "jitter_distance": 0},
+    {"jitter_tip": True, "jitter_distance": float("nan")}, {"jitter_tip": True, "jitter_distance": True},
+    {"jitter_tip": True, "jitter_distance": "far"}, {"jitter_tip": True, "jitter_speed": 0},
+    {"jitter_tip": True, "jitter_speed": float("inf")},
+])
+def test_jitter_rejects_invalid_settings_before_motion(kwargs):
+    driver = _configured_driver()
+    with pytest.raises(ValueError, match="jitter"):
+        driver.transfer("1A1", "1A2", 50, **kwargs)
+    with pytest.raises(ValueError, match="jitter"):
+        driver.mix(50, "3A1", **kwargs)
+    assert driver.executed_commands == []
+
+
+def test_jitter_distance_must_fit_inside_the_well():
+    driver = _configured_driver()
+    driver.config["loaded_labware"]["3"] = (
+        "labware_1", "narrow_wells",
+        {"definition": {"wells": {"A2": {"shape": "circular", "diameter": 1.5},
+                                  "A1": {"shape": "rectangular", "xDimension": 8, "yDimension": 3}}}},
+    )
+
+    with pytest.raises(ValueError, match="half the width of well A2"):
+        driver.transfer("1A1", "1A2", 50, jitter_tip=True)
+    with pytest.raises(ValueError, match="half the width of well A1"):
+        driver.mix(50, "3A1", jitter_tip=True, jitter_distance=1.5)
+    assert driver.executed_commands == []
+
+    driver.mix(50, "3A1", jitter_tip=True, jitter_distance=1.4)
+    assert len(_validated_moves(driver)) >= 9
