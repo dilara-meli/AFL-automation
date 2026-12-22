@@ -311,3 +311,88 @@ def test_apiserver_module_all():
     import AFL.automation.APIServer as apiserver_module
     assert hasattr(apiserver_module, '__all__')
     assert 'APIServer' in apiserver_module.__all__
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+@pytest.mark.parametrize("threads", [None, 4])
+def test_waitress_uses_explicit_threads_without_camera_hooks(monkeypatch, threaded, threads):
+    import importlib
+
+    module = importlib.import_module("AFL.automation.APIServer.APIServer")
+    monkeypatch.setattr(module, "_ADVERTISE_ZEROCONF", False)
+    monkeypatch.setattr(module, "_HAVE_WAITRESS", True)
+    served = []
+    monkeypatch.setattr(module, "wsgi_serve", lambda app, **kwargs: served.append(kwargs))
+    driver = DummyDriver(name="ThreadSettings", overrides={"server_threads": 32})
+    validated = []
+    driver.validate_server_threads = validated.append
+    server = APIServer(name="ThreadSettingsServer")
+    server.create_queue(driver, add_unqueued=False)
+    monkeypatch.setattr(server, "init", lambda: None)
+    kwargs = {} if threads is None else {"threads": threads}
+
+    if threaded:
+        server.run_threaded(start_thread=False, use_waitress=True, **kwargs).run()
+    else:
+        server.run(use_waitress=True, **kwargs)
+
+    assert served == [{"threads": 1 if threads is None else threads}]
+    assert validated == []
+
+
+def test_queued_dispatch_still_selects_a_named_device():
+    class Child(Driver):
+        @Driver.queued()
+        def report(self, value):
+            return value
+
+    driver = Driver(name="Parent")
+    driver.child = Child(name="Child")
+    driver.app = SimpleNamespace(logger=logging.getLogger("QueuedDispatch"))
+
+    assert driver.execute(task_name="report", device="child", value=7) == 7
+    with pytest.raises(ValueError, match="Device 'missing' not found"):
+        driver.execute(task_name="report", device="missing", value=7)
+
+
+def test_driver_routes_use_effective_commands_and_render_metadata():
+    class First(Driver):
+        @Driver.queued()
+        def choose(self, first=1):
+            return first
+
+        @Driver.unqueued(render_hint="html")
+        def label(self, text="hello"):
+            return f"<p>{text}</p>"
+
+        @Driver.unqueued()
+        def read_only(self):
+            return "first"
+
+    class Second(First):
+        @Driver.queued()
+        def choose(self, *, second=2):
+            return second
+
+        def read_only(self):
+            return "second"
+
+    first = First(name="First")
+    second = Second(name="Second")
+    server = APIServer(name="EffectiveCommands")
+    server.add_standard_routes()
+    server.create_queue(second)
+    client = server.app.test_client()
+
+    assert first.queued.function_info["choose"]["kwargs"] == [("first", 1)]
+    commands = client.get("/get_queued_commands").get_json()
+    assert commands["choose"]["kwargs"] == [["second", 2]]
+    assert "read_only" not in client.get("/get_unqueued_commands").get_json()
+    assert client.get("/query_driver?r=read_only").status_code == 404
+    rendered = client.get("/label?text=sample")
+    assert rendered.status_code == 200
+    assert rendered.mimetype == "text/html"
+    assert rendered.data == b"<p>sample</p>"
+    queried = client.get("/query_driver?r=label&text=sample")
+    assert queried.status_code == 200
+    assert queried.data == b"<p>sample</p>"

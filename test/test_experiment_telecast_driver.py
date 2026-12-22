@@ -405,6 +405,29 @@ def test_frame_and_status(driver):
     assert status["frame_size"] == [32, 24]
 
 
+def test_telecast_frame_status_and_commands_through_api(driver):
+    from AFL.automation.APIServer import APIServer
+
+    server = APIServer(name="TelecastAPI")
+    server.add_standard_routes()
+    server.create_queue(driver)
+    client = server.app.test_client()
+    driver.start()
+    try:
+        frame = client.get("/frame")
+        assert frame.status_code == 200
+        assert frame.mimetype == "image/jpeg"
+        assert frame.data.startswith(b"\xff\xd8")
+        status = client.get("/query_driver?r=status")
+        assert status.status_code == 200
+        assert status.get_json()["running"] is True
+        assert status.get_json()["cameras"] == ["cam"]
+        assert {"start", "end"} <= client.get("/get_queued_commands").get_json().keys()
+        assert {"frame", "status"} <= client.get("/get_unqueued_commands").get_json().keys()
+    finally:
+        driver.end()
+
+
 def test_mjpeg_stream_server(camera):
     port = free_port()
     driver = make_driver({"cam": camera}, stream_port=port, stream_bind_address="127.0.0.1", stream_fps=50)
