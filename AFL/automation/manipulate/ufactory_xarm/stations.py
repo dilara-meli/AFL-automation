@@ -96,11 +96,12 @@ class StationMotion:
         rotation = np.asarray(_rotation(self.station.pose[3:]))
         return tuple(rotation.T @ (np.asarray(self.target[:3]) - np.asarray(self.position[:3])))
 
-    def move_to(self, x, y, z):
+    def move_to(self, x, y, z, *, speed_mm_s=None, label=None):
         """Execute one linear TCP leg while retaining the entry orientation."""
         target = (x, y, z, *self.entry[3:])
-        self.arm._step(f"move at {self.station.name}",
-                       lambda: self.arm._move_pose(target, self.station.name))
+        options = {} if speed_mm_s is None else {"speed_mm_s": speed_mm_s}
+        self.arm._step(label or f"move at {self.station.name}",
+                       lambda: self.arm._move_pose(target, self.station.name, **options))
         self.position = target
 
     def move_relative(self, dx=0., dy=0., dz=0.):
@@ -348,7 +349,7 @@ class Station:
 
     def _pause_at_endpoint(self, arm, operation, motion, entry_poses, retreat_waypoints,
                            *, release=None, retreat=False, release_allowed=False,
-                           hold_time_s=0.):
+                           hold_time_s=0., release_steps=1, release_step_dwell_s=0.):
         """Save an endpoint and optionally execute its release and retreat phases."""
         arm._validate_operation_flags(release=release, retreat=retreat)
         context = arm._set_station_context(
@@ -356,6 +357,7 @@ class Station:
             entry_poses, getattr(motion, "approach", None), retreat_waypoints,
             retreat_rpy=motion.entry[3:],
             release_allowed=release_allowed, hold_time_s=hold_time_s,
+            release_steps=release_steps, release_step_dwell_s=release_step_dwell_s,
         )
         if release:
             arm._release_station_context(verify_pose=False)
@@ -637,13 +639,50 @@ class OT2(Station):
 
         return arm._run_operation("pickup", perform)
 
+    @staticmethod
+    def _contact_options(contact_approach_mm, contact_speed_mm_s, contact_collision_sensitivity):
+        """Validate the optional slow final approach used for gentle placements."""
+        def positive(value, name):
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value <= 0):
+                raise ValueError(f"{name} must be a finite positive number")
+            return float(value)
+
+        if contact_approach_mm is None:
+            if contact_speed_mm_s is not None or contact_collision_sensitivity is not None:
+                raise ValueError("contact_speed_mm_s and contact_collision_sensitivity "
+                                 "require contact_approach_mm")
+            return None
+        approach_mm = positive(contact_approach_mm, "contact_approach_mm")
+        speed = None if contact_speed_mm_s is None else positive(
+            contact_speed_mm_s, "contact_speed_mm_s")
+        sensitivity = contact_collision_sensitivity
+        if sensitivity is not None and (isinstance(sensitivity, bool) or not isinstance(sensitivity, int)
+                                        or not 0 <= sensitivity <= 5):
+            raise ValueError("contact_collision_sensitivity must be an integer from 0 to 5")
+        return approach_mm, speed, sensitivity
+
     @station_operation
     def place(self, arm, location=None, *, tcp_offset_mm=None, use_labware_offset=False, hold_time_s=0.,
-              approach=None, release=False, retreat=False):
+              approach=None, release=False, retreat=False, contact_approach_mm=None,
+              contact_speed_mm_s=None, contact_collision_sensitivity=None, release_steps=1,
+              release_step_dwell_s=0.):
+        """Place held labware, optionally with a slow final approach and stepped release.
+
+        contact_approach_mm stops that far above the target (base Z) at normal
+        speed, then descends the rest at contact_speed_mm_s. During that final
+        descent, contact_collision_sensitivity (1-5, 5 most sensitive)
+        temporarily replaces the controller setting as a safety net. The arm
+        holds for hold_time_s before release; release_steps > 1 opens the jaws
+        gradually, pausing release_step_dwell_s between steps.
+        """
         def perform():
             arm._ensure_station_context_clear()
             arm._validate_operation_flags(release=release, retreat=retreat)
             duration = self._hold_duration(hold_time_s)
+            contact = self._contact_options(
+                contact_approach_mm, contact_speed_mm_s, contact_collision_sensitivity)
+            arm._validate_release_profile(release_steps, release_step_dwell_s)
             item = arm.attached_labware
             if item is None:
                 raise ValueError("placement requires attached labware")
@@ -668,13 +707,32 @@ class OT2(Station):
             motion.deck_bounds = deck_bounds
             for waypoint in self._deck_route(motion, carrying=True):
                 motion.move_to(*waypoint)
-            motion.move_to(*motion.target[:3])
+            if contact is None:
+                motion.move_to(*motion.target[:3])
+            else:
+                self._contact_descent(arm, motion, *contact)
             route = self._deck_route(motion, carrying=True, retreat=True)
             return self._pause_at_endpoint(
                 arm, "placement", motion, entries, route, release=release,
-                retreat=retreat, release_allowed=True, hold_time_s=duration)
+                retreat=retreat, release_allowed=True, hold_time_s=duration,
+                release_steps=release_steps, release_step_dwell_s=release_step_dwell_s)
 
         return arm._run_operation("placement", perform)
+
+    def _contact_descent(self, arm, motion, approach_mm, speed_mm_s, sensitivity):
+        """Stop above the target, then finish the descent slowly under the safety net."""
+        x, y, z = motion.target[:3]
+        pre_contact_z = z + approach_mm / 1000.
+        if motion.position[2] > pre_contact_z:
+            motion.move_to(x, y, pre_contact_z,
+                           label=f"move {approach_mm:g} mm above target at {self.name}")
+        speed_text = "" if speed_mm_s is None else f" at {speed_mm_s:g} mm/s"
+        label = f"contact approach at {self.name}{speed_text}"
+        if sensitivity is None:
+            motion.move_to(x, y, z, speed_mm_s=speed_mm_s, label=label)
+            return
+        with arm._temporary_collision_sensitivity(sensitivity):
+            motion.move_to(x, y, z, speed_mm_s=speed_mm_s, label=label)
 
     def __init__(
         self,
@@ -1491,9 +1549,19 @@ class UVVis(VialTurbidity):
 
 
 class AzentaIntelliXCapS1(Station):
-    """Cap/decap along a configured X-Z line into and out of engage."""
+    """Cap/decap along a configured X-Z line into and out of engage.
+
+    With hold_at_engage=True, cap/decap stop at engage and leave the arm in a
+    compliant hold: the gripper keeps the vial, but joint-teaching mode lets
+    the capper move it instead of the arm forcing a fixed XYZ. Call
+    finish_engage() after the capper cycle to resume position control,
+    record the measured endpoint, and withdraw with the vial.
+    """
 
     default_approach = "horizontal"
+    # Joint-teaching mode frees the wrist too; refuse an automatic withdrawal
+    # if the capper rotated the TCP further than this from the entry RPY.
+    engage_hold_max_rotation_deg = 5.0
 
     def __init__(self, config_path: Optional[str] = None, *, linear_rail_position: object = _UNSET) -> None:
         config = self._load_config("azenta_intellixcap_s1.yaml", config_path)
@@ -1513,6 +1581,13 @@ class AzentaIntelliXCapS1(Station):
             raise ValueError("engage_approach.angle_deg must be finite and strictly between -90 and 90")
         self.engage_approach_distance_mm = float(distance)
         self.engage_approach_angle_deg = float(angle)
+        hold = config.get("engage_hold", {})
+        if not isinstance(hold, dict):
+            raise ValueError("engage_hold must be a mapping")
+        detection = hold.get("motion_detection", True)
+        if type(detection) is not bool:
+            raise ValueError("engage_hold.motion_detection must be a boolean")
+        self.engage_hold_motion_detection = detection
         self.has_cap = False
         self.last_operation = None
         self.last_capped_vial = None
@@ -1533,30 +1608,44 @@ class AzentaIntelliXCapS1(Station):
     @station_operation
     def cap(self, arm, labware=None, address=None, *, dwell_s=2.0,
             collision_sensitivity=0, tcp_offset_mm=None, use_labware_offset=False,
-            retreat=False):
-        """Use the stored cap on a vial; decap must have completed first."""
+            retreat=False, hold_at_engage=False):
+        """Use the stored cap on a vial; decap must have completed first.
+
+        hold_at_engage=True skips the dwell, leaves the vial gripped in a
+        compliant hold at engage, and requires finish_engage() next.
+        """
         result = arm._run_operation("cap", partial(
             self._sequence, arm, "cap", labware, address, dwell_s,
-            collision_sensitivity, tcp_offset_mm, use_labware_offset, retreat))
+            collision_sensitivity, tcp_offset_mm, use_labware_offset, retreat,
+            hold_at_engage))
         result["has_cap"] = self.has_cap
         return result
 
     @station_operation
     def decap(self, arm, labware=None, address=None, *, dwell_s=2.0,
               collision_sensitivity=0, tcp_offset_mm=None, use_labware_offset=False,
-              retreat=False):
-        """Remove a vial's cap into the station's empty cap slot."""
+              retreat=False, hold_at_engage=False):
+        """Remove a vial's cap into the station's empty cap slot.
+
+        hold_at_engage=True skips the dwell, leaves the vial gripped in a
+        compliant hold at engage, and requires finish_engage() next.
+        """
         result = arm._run_operation("decap", partial(
             self._sequence, arm, "decap", labware, address, dwell_s,
-            collision_sensitivity, tcp_offset_mm, use_labware_offset, retreat))
+            collision_sensitivity, tcp_offset_mm, use_labware_offset, retreat,
+            hold_at_engage))
         result["has_cap"] = self.has_cap
         return result
 
     def _sequence(self, arm, operation, labware, address, dwell_s,
                   collision_sensitivity, tcp_offset_mm, use_labware_offset,
-                  retreat=False):
+                  retreat=False, hold_at_engage=False):
         arm._ensure_station_context_clear()
         arm._validate_operation_flags(retreat=retreat)
+        if type(hold_at_engage) is not bool:
+            raise ValueError("hold_at_engage must be a boolean")
+        if hold_at_engage and retreat:
+            raise ValueError("hold_at_engage cannot retreat; call finish_engage(retreat=True)")
         if (isinstance(collision_sensitivity, bool) or not isinstance(collision_sensitivity, int)
                 or not 0 <= collision_sensitivity <= 5):
             raise ValueError("collision_sensitivity must be an integer from 0 to 5")
@@ -1617,19 +1706,30 @@ class AzentaIntelliXCapS1(Station):
                 f"record pre-dwell pose at {self.name}",
                 lambda: self._capture_dwell_tcp(arm, "pre"),
             )
-            arm._step(f"dwell {dwell:g} s at {self.name}", lambda: time.sleep(dwell))
-            arm._step(
-                f"record post-dwell pose at {self.name}",
-                lambda: self._capture_dwell_tcp(arm, "post"),
-            )
-            motion.position = self.post_dwell_tcp_pose
-        self.has_cap = operation == "decap"
-        self.last_operation = operation
-        if operation == "cap":
-            self.last_capped_vial = item
-        arm.logger.info("%s %s completed; cap at station: %s", self.name, operation, self.has_cap)
+            if not hold_at_engage:
+                arm._step(f"dwell {dwell:g} s at {self.name}", lambda: time.sleep(dwell))
+                arm._step(
+                    f"record post-dwell pose at {self.name}",
+                    lambda: self._capture_dwell_tcp(arm, "post"),
+                )
+                motion.position = self.post_dwell_tcp_pose
         motion.address = target_address
         motion.approach = approach
+        if hold_at_engage:
+            # Collision sensitivity is restored above, while still in position
+            # mode. The withdrawal route is set by finish_engage from the
+            # endpoint measured after the capper cycle.
+            result = self._pause_at_endpoint(arm, operation, motion, entry_poses,
+                                             [motion.entry[:3]])
+            arm._station_context.phase = "engaged"
+            arm._step(f"hold vial compliantly at {self.name}",
+                      lambda: arm._set_compliant(
+                          True, motion_detection=self.engage_hold_motion_detection))
+            arm.logger.info("%s %s holding at engage; call finish_engage() after the capper cycle",
+                            self.name, operation)
+            return {**result, "phase": "engaged", "can_retreat": False,
+                    "vial_capped": False, "has_cap": self.has_cap}
+        self._record_completion(arm, operation, item)
         # The capper can displace the TCP during dwell. Anchor withdrawal at
         # the measured endpoint to keep its Y fixed and its X-Z angle exact.
         retreat_base_xyz = self._engage_base_point(motion.position[:3])
@@ -1637,6 +1737,60 @@ class AzentaIntelliXCapS1(Station):
             arm, operation, motion, entry_poses, [retreat_base_xyz, motion.entry[:3]],
             retreat=retreat)
         return {**result, "vial_capped": operation == "cap", "has_cap": self.has_cap}
+
+    def _record_completion(self, arm, operation, item):
+        self.has_cap = operation == "decap"
+        self.last_operation = operation
+        if operation == "cap":
+            self.last_capped_vial = item
+        arm.logger.info("%s %s completed; cap at station: %s", self.name, operation, self.has_cap)
+
+    @station_operation(resumes_context=True)
+    def finish_engage(self, arm, *, retreat=True):
+        """Resume a cap/decap paused by hold_at_engage, still holding the vial.
+
+        Restores position control where the capper left the arm, records that
+        TCP as the post-dwell endpoint (the next cap's reference), and
+        withdraws along the configured line from it when retreat is true.
+        """
+        def perform():
+            arm._validate_operation_flags(retreat=retreat)
+            context = arm._station_context
+            if (context is None or context.station is not self or context.phase != "engaged"
+                    or context.operation not in ("cap", "decap")):
+                raise RuntimeError(f"finish_engage requires a cap/decap held at {self.name}")
+            arm._step(f"resume position control at {self.name}",
+                      lambda: arm._set_compliant(False))
+            measured = arm._step(
+                f"record post-dwell pose at {self.name}",
+                lambda: self._capture_dwell_tcp(arm, "post"),
+            )
+            rotation_deg = max(
+                abs(math.degrees(math.atan2(math.sin(measured[3 + i] - context.retreat_rpy[i]),
+                                            math.cos(measured[3 + i] - context.retreat_rpy[i]))))
+                for i in range(3)
+            )
+            if rotation_deg > self.engage_hold_max_rotation_deg:
+                raise RuntimeError(
+                    f"TCP rotated {rotation_deg:.1f} deg during the compliant hold at {self.name} "
+                    f"(limit {self.engage_hold_max_rotation_deg:g} deg); withdraw manually")
+            self._record_completion(arm, context.operation, context.item)
+            # Withdraw from the measured endpoint so Y stays fixed and the
+            # X-Z angle is exact, as after a timed dwell.
+            context.expected_pose = tuple(measured)
+            context.retreat_waypoints = (
+                self._engage_base_point(measured[:3]), *context.retreat_waypoints)
+            context.phase = "at_target"
+            if retreat:
+                arm._retreat_station_context(verify_pose=False)
+            return {"labware_id": context.item.name if context.item is not None else None,
+                    "phase": context.phase, "can_release": False,
+                    "can_retreat": context.phase != "at_base",
+                    "vial_capped": context.operation == "cap", "has_cap": self.has_cap}
+
+        result = arm._run_operation("finish_engage", perform)
+        result["has_cap"] = self.has_cap
+        return result
 
     def _capture_dwell_tcp(self, arm, phase):
         tcp_pose = tuple(arm._read_tcp())

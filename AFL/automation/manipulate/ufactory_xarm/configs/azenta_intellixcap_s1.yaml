@@ -16,6 +16,12 @@ poses:
 engage_approach:
   distance_mm: 45.0
   angle_deg: 20.0
+# Compliant hold used by cap/decap(hold_at_engage=True) until finish_engage():
+# the gripper keeps the vial while joint-teaching mode lets the capper move
+# the arm. The controller's manual-mode motion detection raises error C37 when
+# the capper pushes the held vial; disable it. Needs firmware >= 1.10.
+engage_hold:
+  motion_detection: false
 locations:
   # Retained as a calibrated vial-bottom reference; cap/decap derive their
   # Cartesian approach point from engage_approach and the engage endpoint.

@@ -11,10 +11,9 @@ import xarray as xr
 
 from AFL.automation.APIServer.Driver import Driver
 from AFL.automation.shared.samplecells import NeutronSampleCell, SampleCell
-from AFL.automation.vision.ImageProcessing import ImageProcessing
 
 
-class RGBCamera(ImageProcessing, Driver):
+class RGBCamera(Driver):
     """
     Driver for capturing RGB images and computing average RGB values.
     
@@ -38,7 +37,7 @@ class RGBCamera(ImageProcessing, Driver):
         },
     }
 
-    def __init__(self, overrides=None, name="RGBCamera", sample_cell=None):
+    def __init__(self, overrides=None, sample_cell=None):
         """
         Initialize RGBCamera driver.
 
@@ -46,8 +45,6 @@ class RGBCamera(ImageProcessing, Driver):
         ----------
         overrides : dict, optional
             Configuration overrides for PersistentConfig.
-        name : str, optional
-            Driver name used for configuration and named-camera dispatch.
         sample_cell : SampleCell, optional
             Geometry and image-processing strategy. Defaults to a neutron
             sample cell configured for the legacy RGB-camera crop.
@@ -68,7 +65,7 @@ class RGBCamera(ImageProcessing, Driver):
         self._background_meta = {}
         Driver.__init__(
             self,
-            name=name,
+            name="RGBCamera",
             defaults=self.gather_defaults(),
             overrides=overrides,
         )

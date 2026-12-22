@@ -29,7 +29,11 @@ def test_independent_module_feedback_and_missing_temperature():
                            {'id': 'sample', 'name': 'tempdeck', 'data': {'currentTemp': 37, 'targetTemp': 37}}]}
     with patch.object(ot2.requests, 'get') as get, patch.object(ot2.time, 'sleep'):
         get.return_value.json.return_value = modules
-        assert driver.set_tempmodule_temperature(37, module_id='sample', hold_time=180)['currentTemp'] == 37
+        with patch.object(driver, 'log_info') as log_info, \
+                patch.object(ot2.time, 'monotonic', side_effect=[100.0, 142.5, 322.5]):
+            assert driver.set_tempmodule_temperature(37, module_id='sample', hold_time=180)['currentTemp'] == 37
+        done = log_info.call_args_list[-1].args[0]
+        assert 'reached 37 C' in done and 'in 42.5 s' in done and 'held 180 s (total 222.5 s)' in done
         assert driver.get_tempmodule_status(module_id='stock')['currentTemp'] == 8
         assert calls == [{'moduleId': 'sample', 'celsius': 37}]
         with pytest.raises(ValueError):

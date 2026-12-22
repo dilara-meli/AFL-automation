@@ -311,3 +311,45 @@ def test_apiserver_module_all():
     import AFL.automation.APIServer as apiserver_module
     assert hasattr(apiserver_module, '__all__')
     assert 'APIServer' in apiserver_module.__all__
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+@pytest.mark.parametrize("threads", [None, 4])
+def test_waitress_uses_explicit_threads_without_camera_hooks(monkeypatch, threaded, threads):
+    import importlib
+
+    module = importlib.import_module("AFL.automation.APIServer.APIServer")
+    monkeypatch.setattr(module, "_ADVERTISE_ZEROCONF", False)
+    monkeypatch.setattr(module, "_HAVE_WAITRESS", True)
+    served = []
+    monkeypatch.setattr(module, "wsgi_serve", lambda app, **kwargs: served.append(kwargs))
+    driver = DummyDriver(name="ThreadSettings", overrides={"server_threads": 32})
+    validated = []
+    driver.validate_server_threads = validated.append
+    server = APIServer(name="ThreadSettingsServer")
+    server.create_queue(driver, add_unqueued=False)
+    monkeypatch.setattr(server, "init", lambda: None)
+    kwargs = {} if threads is None else {"threads": threads}
+
+    if threaded:
+        server.run_threaded(start_thread=False, use_waitress=True, **kwargs).run()
+    else:
+        server.run(use_waitress=True, **kwargs)
+
+    assert served == [{"threads": 1 if threads is None else threads}]
+    assert validated == []
+
+
+def test_queued_dispatch_still_selects_a_named_device():
+    class Child(Driver):
+        @Driver.queued()
+        def report(self, value):
+            return value
+
+    driver = Driver(name="Parent")
+    driver.child = Child(name="Child")
+    driver.app = SimpleNamespace(logger=logging.getLogger("QueuedDispatch"))
+
+    assert driver.execute(task_name="report", device="child", value=7) == 7
+    with pytest.raises(ValueError, match="Device 'missing' not found"):
+        driver.execute(task_name="report", device="missing", value=7)
